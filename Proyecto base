@@ -1,0 +1,2595 @@
+import json
+import os
+import sys
+import subprocess
+import calendar
+from datetime import datetime, date, timedelta
+import tkinter as tk
+from tkinter import messagebox, colorchooser, ttk
+import webbrowser
+import requests   # Para Gemini
+
+# Google Classroom imports
+import pickle
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+
+# Intentar plyer para notificaciones
+try:
+    from plyer import notification
+    PLYER_AVAILABLE = True
+except ImportError:
+    PLYER_AVAILABLE = False
+    print("⚠️ 'plyer' no instalado. Las notificaciones se mostrarán en consola.")
+
+# ----------------------------------------------------------------------
+# Paletas de colores 
+# ----------------------------------------------------------------------
+THEME_LIGHT = {
+    "bg_primary":     "#FFFFFF",
+    "bg_secondary":   "#F7F7F5",
+    "bg_tertiary":    "#F0EFEB",
+    "bg_hover":       "#EFEFEC",
+    "bg_today":       "#E1F5EE",
+    "accent":         "#1D9E75",
+    "accent_hover":   "#178562",
+    "accent_text":    "#FFFFFF",
+    "text_primary":   "#1A1A18",
+    "text_secondary": "#6B6B67",
+    "text_tertiary":  "#A0A09C",
+    "border":         "#E3E3DF",
+    "festivo":        "#D85A30",
+    "font":           "Helvetica",
+}
+
+THEME_DARK = {
+    "bg_primary":     "#1E1E1E",
+    "bg_secondary":   "#252526",
+    "bg_tertiary":    "#2D2D30",
+    "bg_hover":       "#2A2A2C",
+    "bg_today":       "#1C3B2F",
+    "accent":         "#2A9D8F",
+    "accent_hover":   "#218277",
+    "accent_text":    "#FFFFFF",
+    "text_primary":   "#E0E0E0",
+    "text_secondary": "#B0B0B0",
+    "text_tertiary":  "#808080",
+    "border":         "#404040",
+    "festivo":        "#E67E55",
+    "font":           "Helvetica",
+}
+
+SWATCHES = ["#2A9D8F", "#378ADD", "#E67E55", "#D4537E", "#7F77DD", "#888780", "#BA7517", "#639922"]
+
+THEME = THEME_LIGHT.copy()
+
+def set_theme(theme_name):
+    global THEME
+    if theme_name == "dark":
+        THEME.update(THEME_DARK)
+    else:
+        THEME.update(THEME_LIGHT)
+
+# ----------------------------------------------------------------------
+# Clase Evento
+# ----------------------------------------------------------------------
+class Evento:
+    def __init__(self, titulo, fecha_inicio, fecha_fin=None, hora="", descripcion="",
+                 es_festivo=False, color="#2A9D8F", nota="", categoria="General", prioritario=False,
+                 contacto_nombre="", contacto_telefono="", reunion_link=""):
+        self.titulo = titulo
+        self.fecha_inicio = fecha_inicio
+        self.fecha_fin = fecha_fin
+        self.hora = hora
+        self.descripcion = descripcion
+        self.es_festivo = es_festivo
+        self.color = color
+        self.nota = nota
+        self.categoria = categoria
+        self.prioritario = prioritario
+        self.contacto_nombre = contacto_nombre
+        self.contacto_telefono = contacto_telefono
+        self.reunion_link = reunion_link
+
+    @property
+    def fecha(self):
+        return self.fecha_inicio
+
+    def to_dict(self):
+        return {
+            "titulo": self.titulo,
+            "fecha_inicio": self.fecha_inicio,
+            "fecha_fin": self.fecha_fin,
+            "hora": self.hora,
+            "descripcion": self.descripcion,
+            "es_festivo": self.es_festivo,
+            "color": self.color,
+            "nota": self.nota,
+            "categoria": self.categoria,
+            "prioritario": self.prioritario,
+            "contacto_nombre": self.contacto_nombre,
+            "contacto_telefono": self.contacto_telefono,
+            "reunion_link": self.reunion_link
+        }
+
+    @classmethod
+    def from_dict(cls, datos):
+        fecha_ini = datos.get("fecha_inicio", datos.get("fecha"))
+        fecha_fin = datos.get("fecha_fin")
+        return cls(
+            datos["titulo"],
+            fecha_ini,
+            fecha_fin,
+            datos.get("hora", ""),
+            datos.get("descripcion", ""),
+            datos.get("es_festivo", False),
+            datos.get("color", "#2A9D8F"),
+            datos.get("nota", ""),
+            datos.get("categoria", "General"),
+            datos.get("prioritario", False),
+            datos.get("contacto_nombre", ""),
+            datos.get("contacto_telefono", ""),
+            datos.get("reunion_link", "")
+        )
+
+    def incluye_fecha(self, fecha_str):
+        if self.fecha_fin is None:
+            return self.fecha_inicio == fecha_str
+        else:
+            return self.fecha_inicio <= fecha_str <= self.fecha_fin
+
+# ----------------------------------------------------------------------
+# Clase HorarioItem
+# ----------------------------------------------------------------------
+class HorarioItem:
+    def __init__(self, dia, hora, titulo, descripcion="", color="#2A9D8F", nota=""):
+        self.dia = dia
+        self.hora = hora
+        self.titulo = titulo
+        self.descripcion = descripcion
+        self.color = color
+        self.nota = nota
+
+    def to_dict(self):
+        return {
+            "dia": self.dia,
+            "hora": self.hora,
+            "titulo": self.titulo,
+            "descripcion": self.descripcion,
+            "color": self.color,
+            "nota": self.nota
+        }
+
+    @classmethod
+    def from_dict(cls, datos):
+        return cls(
+            datos["dia"],
+            datos["hora"],
+            datos["titulo"],
+            datos.get("descripcion", ""),
+            datos.get("color", "#2A9D8F"),
+            datos.get("nota", "")
+        )
+
+# ----------------------------------------------------------------------
+# Gestor de notificaciones
+# ----------------------------------------------------------------------
+class NotificationManager:
+    @staticmethod
+    def send_notification(title, message):
+        if PLYER_AVAILABLE:
+            try:
+                notification.notify(title=title, message=message, timeout=10)
+                return True
+            except Exception as e:
+                print(f"Error: {e}")
+                return False
+        else:
+            print(f"🔔 {title}: {message}")
+            return False
+
+# ----------------------------------------------------------------------
+# Diálogo de día 
+# ----------------------------------------------------------------------
+class DialogoDia:
+    def __init__(self, parent, fecha_str, app):
+        self.parent = parent
+        self.fecha = fecha_str
+        self.app = app
+
+        self.top = tk.Toplevel(parent)
+        fecha_display = datetime.strptime(fecha_str, "%Y-%m-%d").strftime("%d de %B, %Y")
+        self.top.title(fecha_display)
+        self.top.geometry("580x620")
+        self.top.configure(bg=THEME["bg_primary"])
+        self.top.resizable(False, False)
+        self.top.transient(parent)
+        self.top.grab_set()
+
+        header = tk.Frame(self.top, bg=THEME["bg_primary"])
+        header.pack(fill=tk.X, padx=24, pady=(20, 0))
+        tk.Label(header, text=fecha_display, font=(THEME["font"], 14, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(side=tk.LEFT)
+        self._btn_accent_local(header, "+ Agregar", self.agregar).pack(side=tk.RIGHT)
+        tk.Frame(self.top, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=12)
+
+        list_frame = tk.Frame(self.top, bg=THEME["bg_primary"])
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=24)
+        self.listbox = tk.Listbox(list_frame, font=(THEME["font"], 10),
+                                  bg=THEME["bg_primary"], fg=THEME["text_primary"],
+                                  selectbackground=THEME["bg_tertiary"], selectforeground=THEME["text_primary"],
+                                  relief=tk.FLAT, bd=0, highlightthickness=0, activestyle="none")
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar = tk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.listbox.yview,
+                                 troughcolor=THEME["bg_secondary"], bg=THEME["border"])
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.config(yscrollcommand=scrollbar.set)
+
+        tk.Frame(self.top, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=12)
+        btn_frame = tk.Frame(self.top, bg=THEME["bg_primary"])
+        btn_frame.pack(fill=tk.X, padx=24, pady=(0, 20))
+        self._btn_outline_local(btn_frame, "Cerrar", self.top.destroy).pack(side=tk.RIGHT, padx=(8, 0))
+        self._btn_outline_local(btn_frame, "Eliminar", self.eliminar).pack(side=tk.RIGHT, padx=(8, 0))
+        self._btn_outline_local(btn_frame, "Editar", self.editar).pack(side=tk.RIGHT)
+        self._btn_outline_local(btn_frame, "⭐ Prioridad", self.toggle_prioridad).pack(side=tk.RIGHT, padx=(8, 0))
+        self._btn_outline_local(btn_frame, "🌐 Abrir enlace", self.abrir_enlace).pack(side=tk.RIGHT, padx=(8, 0))
+        self._btn_outline_local(btn_frame, "✨ Empujón Gemini", self.empujon_gemini).pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.cargar_eventos()
+
+    def _btn_accent_local(self, parent, text, command):
+        return tk.Button(parent, text=text, command=command, font=(THEME["font"], 10),
+                         bg=THEME["accent"], fg=THEME["accent_text"],
+                         activebackground=THEME["accent_hover"], activeforeground=THEME["accent_text"],
+                         relief=tk.FLAT, bd=0, padx=12, pady=5, cursor="hand2")
+
+    def _btn_outline_local(self, parent, text, command):
+        btn = tk.Button(parent, text=text, command=command, font=(THEME["font"], 10),
+                        bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                        activebackground=THEME["bg_hover"], activeforeground=THEME["text_primary"],
+                        relief=tk.FLAT, bd=0, highlightbackground=THEME["border"], highlightthickness=1,
+                        padx=12, pady=5, cursor="hand2")
+        btn.bind("<Enter>", lambda e: btn.config(bg=THEME["bg_hover"]))
+        btn.bind("<Leave>", lambda e: btn.config(bg=THEME["bg_primary"]))
+        return btn
+
+    def cargar_eventos(self):
+        self.listbox.delete(0, tk.END)
+        self.eventos_dia = self.app.obtener_todos_eventos_dia(self.fecha)
+        for ev in self.eventos_dia:
+            hora_str = ev.hora if ev.hora else "Sin hora"
+            prefijo = "● Festivo  " if ev.es_festivo else "○  "
+            prio_mark = "⭐ " if getattr(ev, 'prioritario', False) else ""
+            link_mark = " 🔗" if ev.reunion_link else ""
+            nota_prev = (ev.nota[:28] + "…") if len(ev.nota) > 28 else ev.nota
+            linea = f"  {prefijo}{hora_str}  —  {prio_mark}{ev.titulo}{link_mark}"
+            if ev.descripcion:
+                linea += f"  ·  {ev.descripcion}"
+            if nota_prev:
+                linea += f"   [{nota_prev}]"
+            if not ev.es_festivo:
+                linea += f"   [Categoría: {ev.categoria}]"
+            self.listbox.insert(tk.END, linea)
+            if getattr(ev, 'prioritario', False):
+                idx = self.listbox.size() - 1
+                self.listbox.itemconfig(idx, bg="#FFF3CD", fg="#7D5A00")
+
+    def agregar(self):
+        self._formulario_evento()
+
+    def editar(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("Seleccionar", "Selecciona un evento para editar.", parent=self.top)
+            return
+        evento = self.eventos_dia[sel[0]]
+        if evento.es_festivo:
+            messagebox.showinfo("Info", "Los festivos fijos no se pueden editar.", parent=self.top)
+            return
+        self._formulario_evento(evento)
+
+    def eliminar(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("Seleccionar", "Selecciona un evento para eliminar.", parent=self.top)
+            return
+        evento = self.eventos_dia[sel[0]]
+        if evento.es_festivo:
+            messagebox.showinfo("Info", "Los festivos fijos no se pueden eliminar.", parent=self.top)
+            return
+        if messagebox.askyesno("Confirmar", f"¿Eliminar «{evento.titulo}»?", parent=self.top):
+            self.app.eliminar_evento_usuario(evento)
+            self.cargar_eventos()
+
+    def toggle_prioridad(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("Seleccionar", "Selecciona un evento para marcar como prioritario.", parent=self.top)
+            return
+        evento = self.eventos_dia[sel[0]]
+        if evento.es_festivo:
+            messagebox.showinfo("Info", "Los festivos no se pueden marcar como prioritarios.", parent=self.top)
+            return
+        self.app.toggle_prioritario(evento)
+        self.cargar_eventos()
+
+    def abrir_enlace(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("Seleccionar", "Selecciona un evento que tenga enlace.", parent=self.top)
+            return
+        evento = self.eventos_dia[sel[0]]
+        if evento.reunion_link:
+            webbrowser.open(evento.reunion_link)
+        else:
+            messagebox.showinfo("Sin enlace", "Este evento no tiene un enlace asociado.", parent=self.top)
+
+    def empujon_gemini(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("Seleccionar", "Selecciona un evento para analizar con Gemini.", parent=self.top)
+            return
+        evento = self.eventos_dia[sel[0]]
+        if evento.es_festivo:
+            messagebox.showinfo("Info", "Los festivos no se analizan.", parent=self.top)
+            return
+        ventana_espera = tk.Toplevel(self.top)
+        ventana_espera.title("Analizando")
+        ventana_espera.geometry("300x100")
+        ventana_espera.configure(bg=THEME["bg_primary"])
+        tk.Label(ventana_espera, text="Consultando a Gemini...", font=(THEME["font"], 11),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(pady=30)
+        ventana_espera.update()
+        tiempo, consejo = self.app.consultar_gemini(evento)
+        ventana_espera.destroy()
+        if tiempo is None:
+            messagebox.showerror("Error", f"No se pudo obtener respuesta:\n{consejo}", parent=self.top)
+        else:
+            messagebox.showinfo("✨ Empujón de Gemini", 
+                                f"Actividad: {evento.titulo}\n\n⏱️ Tiempo estimado: {tiempo}\n\n💡 {consejo}\n\n¡Manos a la obra!",
+                                parent=self.top)
+
+    # ----- Formulario -----
+    def _formulario_evento(self, evento=None):
+        ventana = tk.Toplevel(self.top)
+        ventana.title("Editar evento" if evento else "Nuevo evento")
+        ventana.geometry("550x950")
+        ventana.configure(bg=THEME["bg_primary"])
+        ventana.resizable(True, True)
+        ventana.transient(self.top)
+        ventana.grab_set()
+
+        canvas = tk.Canvas(ventana, bg=THEME["bg_primary"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(ventana, orient=tk.VERTICAL, command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=THEME["bg_primary"])
+        scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        main = scrollable_frame
+
+        tk.Label(main, text="Editar evento" if evento else "Nuevo evento",
+                 font=(THEME["font"], 14, "bold"), bg=THEME["bg_primary"], fg=THEME["text_primary"]
+                 ).pack(anchor="w", padx=24, pady=(22, 0))
+        tk.Frame(main, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=12)
+
+        def campo(label_text):
+            tk.Label(main, text=label_text, font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                     fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+            entry = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                             fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                             highlightbackground=THEME["border"], highlightthickness=1)
+            entry.pack(fill=tk.X, ipady=7)
+            return entry
+
+        entry_titulo = campo("Título")
+        if evento:
+            entry_titulo.insert(0, evento.titulo)
+
+        # Fechas
+        frame_fechas = tk.Frame(main, bg=THEME["bg_primary"])
+        frame_fechas.pack(fill=tk.X, pady=5)
+        multi_var = tk.BooleanVar(value=evento and evento.fecha_fin is not None and evento.fecha_fin != evento.fecha_inicio)
+        chk_multi = tk.Checkbutton(frame_fechas, text="Evento de varios días", variable=multi_var,
+                                   bg=THEME["bg_primary"], fg=THEME["text_primary"],
+                                   selectcolor=THEME["bg_primary"], font=(THEME["font"], 9))
+        chk_multi.pack(anchor="w", pady=2)
+
+        fechas_frame = tk.Frame(main, bg=THEME["bg_primary"])
+        fechas_frame.pack(fill=tk.X, pady=5)
+
+        tk.Label(fechas_frame, text="Fecha inicio:", font=(THEME["font"], 9),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).grid(row=0, column=0, sticky="e")
+        entry_inicio = tk.Entry(fechas_frame, width=12, font=(THEME["font"], 10),
+                                bg=THEME["bg_secondary"], fg=THEME["text_primary"],
+                                relief=tk.FLAT, highlightbackground=THEME["border"], highlightthickness=1)
+        entry_inicio.grid(row=0, column=1, padx=5, pady=3)
+        if evento:
+            entry_inicio.insert(0, evento.fecha_inicio)
+        else:
+            entry_inicio.insert(0, datetime.now().strftime("%Y-%m-%d"))
+
+        tk.Label(fechas_frame, text="Fecha fin:", font=(THEME["font"], 9),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).grid(row=1, column=0, sticky="e")
+        entry_fin = tk.Entry(fechas_frame, width=12, font=(THEME["font"], 10),
+                             bg=THEME["bg_secondary"], fg=THEME["text_primary"],
+                             relief=tk.FLAT, highlightbackground=THEME["border"], highlightthickness=1)
+        entry_fin.grid(row=1, column=1, padx=5, pady=3)
+        if evento and evento.fecha_fin:
+            entry_fin.insert(0, evento.fecha_fin)
+        else:
+            entry_fin.insert(0, datetime.now().strftime("%Y-%m-%d"))
+
+        def toggle_fin():
+            if multi_var.get():
+                entry_fin.config(state=tk.NORMAL)
+            else:
+                entry_fin.config(state=tk.DISABLED)
+                entry_fin.delete(0, tk.END)
+                entry_fin.insert(0, entry_inicio.get())
+        toggle_fin()
+        chk_multi.config(command=toggle_fin)
+
+        # Hora
+        tk.Label(main, text="Hora", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        frame_hora = tk.Frame(main, bg=THEME["bg_primary"])
+        frame_hora.pack(fill=tk.X, pady=2)
+        spin_hora = tk.Spinbox(frame_hora, from_=0, to=23, width=3, format="%02.0f",
+                               font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                               fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                               highlightbackground=THEME["border"], highlightthickness=1)
+        spin_hora.pack(side=tk.LEFT)
+        tk.Label(frame_hora, text=":", font=(THEME["font"], 11), bg=THEME["bg_primary"],
+                 fg=THEME["text_primary"]).pack(side=tk.LEFT, padx=2)
+        spin_minuto = tk.Spinbox(frame_hora, from_=0, to=59, width=3, format="%02.0f", increment=5,
+                                 font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                                 fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                                 highlightbackground=THEME["border"], highlightthickness=1)
+        spin_minuto.pack(side=tk.LEFT)
+        if evento and evento.hora:
+            try:
+                h, m = map(int, evento.hora.split(":"))
+                spin_hora.delete(0, tk.END); spin_hora.insert(0, f"{h:02d}")
+                spin_minuto.delete(0, tk.END); spin_minuto.insert(0, f"{m:02d}")
+            except:
+                pass
+        else:
+            ahora = datetime.now()
+            spin_hora.delete(0, tk.END); spin_hora.insert(0, f"{ahora.hour:02d}")
+            spin_minuto.delete(0, tk.END); spin_minuto.insert(0, f"{ahora.minute:02d}")
+
+        def poner_hora_actual():
+            ahora = datetime.now()
+            spin_hora.delete(0, tk.END); spin_hora.insert(0, f"{ahora.hour:02d}")
+            spin_minuto.delete(0, tk.END); spin_minuto.insert(0, f"{ahora.minute:02d}")
+
+        tk.Button(frame_hora, text="🕒 Ahora", command=poner_hora_actual,
+                  font=(THEME["font"], 9), bg=THEME["bg_secondary"], fg=THEME["text_secondary"],
+                  relief=tk.FLAT, bd=0, highlightbackground=THEME["border"], highlightthickness=1,
+                  padx=6, cursor="hand2").pack(side=tk.LEFT, padx=10)
+
+        entry_desc = campo("Descripción corta")
+        if evento and evento.descripcion:
+            entry_desc.insert(0, evento.descripcion)
+
+        # Categoría
+        tk.Label(main, text="Categoría", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        combo_cat = ttk.Combobox(main, values=self.app.categorias, font=(THEME["font"], 10))
+        combo_cat.pack(fill=tk.X, ipady=5, pady=(0, 5))
+        combo_cat.set(evento.categoria if evento else "General")
+        combo_cat.bind("<KeyRelease>", lambda e: None)
+
+        # Color
+        tk.Label(main, text="Color", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        color_var = tk.StringVar(value=evento.color if evento else SWATCHES[0])
+        swatch_frame = tk.Frame(main, bg=THEME["bg_primary"])
+        swatch_frame.pack(anchor="w")
+        swatch_btns = []
+        def seleccionar_color(c, btn):
+            color_var.set(c)
+            for b in swatch_btns:
+                b.config(relief=tk.FLAT, bd=0, highlightbackground=THEME["bg_primary"], highlightthickness=2)
+            btn.config(highlightbackground=THEME["text_primary"], highlightthickness=2)
+        for c in SWATCHES:
+            b = tk.Button(swatch_frame, bg=c, width=2, height=1, relief=tk.FLAT, bd=0,
+                          highlightbackground=THEME["bg_primary"], highlightthickness=2,
+                          cursor="hand2", activebackground=c)
+            b.config(command=lambda col=c, btn=b: seleccionar_color(col, btn))
+            b.pack(side=tk.LEFT, padx=3)
+            swatch_btns.append(b)
+            if c == color_var.get():
+                b.config(highlightbackground=THEME["text_primary"], highlightthickness=2)
+        def elegir_color_custom():
+            codigo = colorchooser.askcolor(title="Color personalizado", initialcolor=color_var.get(), parent=ventana)[1]
+            if codigo:
+                color_var.set(codigo)
+        tk.Button(swatch_frame, text="…", command=elegir_color_custom,
+                  font=(THEME["font"], 10), bg=THEME["bg_secondary"], fg=THEME["text_secondary"],
+                  relief=tk.FLAT, bd=0, highlightbackground=THEME["border"], highlightthickness=1,
+                  padx=6, cursor="hand2").pack(side=tk.LEFT, padx=(6, 0))
+
+        # Nota
+        tk.Label(main, text="Nota", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        nota_frame = tk.Frame(main, bg=THEME["bg_secondary"], highlightbackground=THEME["border"], highlightthickness=1)
+        nota_frame.pack(fill=tk.BOTH, expand=True)
+        text_nota = tk.Text(nota_frame, height=5, wrap=tk.WORD, font=(THEME["font"], 10),
+                            bg=THEME["bg_secondary"], fg=THEME["text_primary"], relief=tk.FLAT, bd=0)
+        scroll_nota = tk.Scrollbar(nota_frame, orient=tk.VERTICAL, command=text_nota.yview)
+        text_nota.config(yscrollcommand=scroll_nota.set)
+        text_nota.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_nota.pack(side=tk.RIGHT, fill=tk.Y)
+        if evento and evento.nota:
+            text_nota.insert("1.0", evento.nota)
+
+        # Prioridad
+        prioridad_var = tk.BooleanVar(value=evento.prioritario if evento else False)
+        chk_prioridad = tk.Checkbutton(main, text="Marcar como prioritario", variable=prioridad_var,
+                                       bg=THEME["bg_primary"], fg=THEME["text_primary"],
+                                       selectcolor=THEME["bg_primary"], font=(THEME["font"], 9))
+        chk_prioridad.pack(anchor="w", pady=(10, 0))
+
+        # Campos adicionales
+        tk.Label(main, text="Nombre de contacto", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        entry_nombre = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                                fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                                highlightbackground=THEME["border"], highlightthickness=1)
+        entry_nombre.pack(fill=tk.X, ipady=7)
+        if evento:
+            entry_nombre.insert(0, evento.contacto_nombre)
+
+        tk.Label(main, text="Teléfono", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        entry_telefono = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                                  fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                                  highlightbackground=THEME["border"], highlightthickness=1)
+        entry_telefono.pack(fill=tk.X, ipady=7)
+        if evento:
+            entry_telefono.insert(0, evento.contacto_telefono)
+
+        tk.Label(main, text="Enlace (URL)", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        entry_link = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                              fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                              highlightbackground=THEME["border"], highlightthickness=1)
+        entry_link.pack(fill=tk.X, ipady=7)
+        if evento:
+            entry_link.insert(0, evento.reunion_link)
+
+        tk.Frame(main, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=(14, 0))
+        footer = tk.Frame(main, bg=THEME["bg_primary"])
+        footer.pack(fill=tk.X, padx=24, pady=14)
+
+        def guardar():
+            titulo = entry_titulo.get().strip()
+            hora_str = f"{int(spin_hora.get()):02d}:{int(spin_minuto.get()):02d}"
+            desc = entry_desc.get().strip()
+            color = color_var.get()
+            nota = text_nota.get("1.0", tk.END).strip()
+            categoria = combo_cat.get().strip()
+            prioritario = prioridad_var.get()
+            contacto_nombre = entry_nombre.get().strip()
+            contacto_telefono = entry_telefono.get().strip()
+            reunion_link = entry_link.get().strip()
+
+            if not categoria:
+                categoria = "General"
+            if not titulo:
+                messagebox.showerror("Error", "El título es obligatorio.", parent=ventana)
+                return
+
+            fecha_inicio_str = entry_inicio.get().strip()
+            try:
+                datetime.strptime(fecha_inicio_str, "%Y-%m-%d")
+            except:
+                messagebox.showerror("Error", "Fecha inicio inválida (formato YYYY-MM-DD)", parent=ventana)
+                return
+
+            fecha_fin_str = None
+            if multi_var.get():
+                fecha_fin_str = entry_fin.get().strip()
+                try:
+                    datetime.strptime(fecha_fin_str, "%Y-%m-%d")
+                except:
+                    messagebox.showerror("Error", "Fecha fin inválida (formato YYYY-MM-DD)", parent=ventana)
+                    return
+                if fecha_fin_str < fecha_inicio_str:
+                    messagebox.showerror("Error", "La fecha fin debe ser posterior o igual a la fecha inicio.", parent=ventana)
+                    return
+            else:
+                fecha_fin_str = None
+
+            if evento:
+                self.app.actualizar_evento_usuario(evento, titulo, fecha_inicio_str, fecha_fin_str,
+                                                   hora_str, desc, color, nota, categoria, prioritario,
+                                                   contacto_nombre, contacto_telefono, reunion_link)
+            else:
+                self.app.agregar_evento_usuario(titulo, fecha_inicio_str, fecha_fin_str,
+                                                hora_str, desc, color, nota, categoria, prioritario,
+                                                contacto_nombre, contacto_telefono, reunion_link)
+            self.cargar_eventos()
+            ventana.destroy()
+
+        tk.Button(footer, text="Cancelar", command=ventana.destroy,
+                  font=(THEME["font"], 10), bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                  activebackground=THEME["bg_hover"], relief=tk.FLAT, bd=0,
+                  highlightbackground=THEME["border"], highlightthickness=1,
+                  padx=12, pady=6, cursor="hand2").pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(footer, text="Guardar", command=guardar,
+                  font=(THEME["font"], 10), bg=THEME["accent"], fg=THEME["accent_text"],
+                  activebackground=THEME["accent_hover"], activeforeground=THEME["accent_text"],
+                  relief=tk.FLAT, bd=0, padx=14, pady=6, cursor="hand2").pack(side=tk.RIGHT)
+
+# ----------------------------------------------------------------------
+# Diálogo Horario
+# ----------------------------------------------------------------------
+class DialogoHorario:
+    def __init__(self, parent, dia, hora, item, app):
+        self.parent = parent
+        self.dia = dia
+        self.hora = hora
+        self.item = item
+        self.app = app
+
+        self.top = tk.Toplevel(parent)
+        dias_nombre = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+        self.top.title(f"Actividad - {dias_nombre[dia]} a las {hora:02d}:00")
+        self.top.geometry("450x550")
+        self.top.configure(bg=THEME["bg_primary"])
+        self.top.resizable(False, False)
+        self.top.transient(parent)
+        self.top.grab_set()
+
+        main = tk.Frame(self.top, bg=THEME["bg_primary"], padx=20, pady=20)
+        main.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(main, text="Título", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        entry_titulo = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                                fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                                highlightbackground=THEME["border"], highlightthickness=1)
+        entry_titulo.pack(fill=tk.X, ipady=7)
+        if item:
+            entry_titulo.insert(0, item.titulo)
+
+        tk.Label(main, text="Descripción", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        entry_desc = tk.Entry(main, font=(THEME["font"], 11), bg=THEME["bg_secondary"],
+                              fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                              highlightbackground=THEME["border"], highlightthickness=1)
+        entry_desc.pack(fill=tk.X, ipady=7)
+        if item:
+            entry_desc.insert(0, item.descripcion)
+
+        tk.Label(main, text="Color", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        color_var = tk.StringVar(value=item.color if item else SWATCHES[0])
+        swatch_frame = tk.Frame(main, bg=THEME["bg_primary"])
+        swatch_frame.pack(anchor="w")
+        swatch_btns = []
+        def seleccionar_color(c, btn):
+            color_var.set(c)
+            for b in swatch_btns:
+                b.config(relief=tk.FLAT, bd=0, highlightbackground=THEME["bg_primary"], highlightthickness=2)
+            btn.config(highlightbackground=THEME["text_primary"], highlightthickness=2)
+        for c in SWATCHES:
+            b = tk.Button(swatch_frame, bg=c, width=2, height=1, relief=tk.FLAT, bd=0,
+                          highlightbackground=THEME["bg_primary"], highlightthickness=2,
+                          cursor="hand2", activebackground=c)
+            b.config(command=lambda col=c, btn=b: seleccionar_color(col, btn))
+            b.pack(side=tk.LEFT, padx=3)
+            swatch_btns.append(b)
+            if c == color_var.get():
+                b.config(highlightbackground=THEME["text_primary"], highlightthickness=2)
+        def elegir_color_custom():
+            codigo = colorchooser.askcolor(title="Color personalizado", initialcolor=color_var.get(), parent=self.top)[1]
+            if codigo:
+                color_var.set(codigo)
+        tk.Button(swatch_frame, text="…", command=elegir_color_custom,
+                  font=(THEME["font"], 10), bg=THEME["bg_secondary"], fg=THEME["text_secondary"],
+                  relief=tk.FLAT, bd=0, highlightbackground=THEME["border"], highlightthickness=1,
+                  padx=6, cursor="hand2").pack(side=tk.LEFT, padx=(6, 0))
+
+        tk.Label(main, text="Nota", font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"]).pack(anchor="w", pady=(10, 2))
+        nota_frame = tk.Frame(main, bg=THEME["bg_secondary"], highlightbackground=THEME["border"], highlightthickness=1)
+        nota_frame.pack(fill=tk.BOTH, expand=True)
+        text_nota = tk.Text(nota_frame, height=5, wrap=tk.WORD, font=(THEME["font"], 10),
+                            bg=THEME["bg_secondary"], fg=THEME["text_primary"], relief=tk.FLAT, bd=0)
+        scroll_nota = tk.Scrollbar(nota_frame, orient=tk.VERTICAL, command=text_nota.yview)
+        text_nota.config(yscrollcommand=scroll_nota.set)
+        text_nota.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_nota.pack(side=tk.RIGHT, fill=tk.Y)
+        if item and item.nota:
+            text_nota.insert("1.0", item.nota)
+
+        btn_frame = tk.Frame(main, bg=THEME["bg_primary"])
+        btn_frame.pack(fill=tk.X, pady=20)
+
+        def guardar():
+            titulo = entry_titulo.get().strip()
+            desc = entry_desc.get().strip()
+            color = color_var.get()
+            nota = text_nota.get("1.0", tk.END).strip()
+            if not titulo:
+                messagebox.showerror("Error", "El título es obligatorio.", parent=self.top)
+                return
+            self.app.agregar_horario_item(self.dia, self.hora, titulo, desc, color, nota)
+            self.top.destroy()
+
+        def eliminar():
+            if messagebox.askyesno("Confirmar", "¿Eliminar esta actividad del horario?"):
+                self.app.eliminar_horario_item(self.dia, self.hora)
+                self.top.destroy()
+
+        btn_guardar = tk.Button(btn_frame, text="Guardar", command=guardar,
+                                font=(THEME["font"], 10), bg=THEME["accent"], fg=THEME["accent_text"],
+                                activebackground=THEME["accent_hover"], activeforeground=THEME["accent_text"],
+                                relief=tk.FLAT, bd=0, padx=12, pady=6, cursor="hand2")
+        btn_guardar.pack(side=tk.LEFT, padx=5)
+        btn_eliminar = tk.Button(btn_frame, text="Eliminar", command=eliminar,
+                                 font=(THEME["font"], 10), bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                                 activebackground=THEME["bg_hover"], relief=tk.FLAT, bd=0,
+                                 highlightbackground=THEME["border"], highlightthickness=1,
+                                 padx=12, pady=6, cursor="hand2")
+        if item:
+            btn_eliminar.pack(side=tk.LEFT, padx=5)
+        btn_cancelar = tk.Button(btn_frame, text="Cancelar", command=self.top.destroy,
+                                 font=(THEME["font"], 10), bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                                 activebackground=THEME["bg_hover"], relief=tk.FLAT, bd=0,
+                                 highlightbackground=THEME["border"], highlightthickness=1,
+                                 padx=12, pady=6, cursor="hand2")
+        btn_cancelar.pack(side=tk.LEFT, padx=5)
+
+# ----------------------------------------------------------------------
+# Diálogo Estadísticas
+# ----------------------------------------------------------------------
+class DialogoEstadisticas:
+    def __init__(self, parent, app):
+        self.parent = parent
+        self.app = app
+        self.top = tk.Toplevel(parent)
+        self.top.title("Estadísticas")
+        self.top.geometry("500x400")
+        self.top.configure(bg=THEME["bg_primary"])
+        tk.Label(self.top, text="Estadísticas de eventos", font=(THEME["font"], 14),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(pady=20)
+        tk.Label(self.top, text="Número total de eventos: " + str(len(app.eventos_usuario)),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack()
+        tk.Button(self.top, text="Cerrar", command=self.top.destroy).pack(pady=20)
+
+# ----------------------------------------------------------------------
+# Clase principal CalendarioApp
+# ----------------------------------------------------------------------
+class CalendarioApp:
+    FESTIVOS_FIJOS = [
+        (1, 1,  "Año Nuevo"),
+        (2, 2,  "Día de la Constitución"),
+        (2, 18, "Miércoles de Ceniza"),
+        (3, 29, "Domingo de Ramos"),
+        (4, 2,  "Jueves Santo"),
+        (4, 3,  "Viernes Santo"),
+        (4, 4,  "Sábado Santo"),
+        (4, 5,  "Domingo de Pascua"),
+        (5, 1,  "Día del Trabajo"),
+        (5, 5,  "Batalla de Puebla"),
+        (9, 16, "Día de la Independencia"),
+        (10, 12,"Día de la Raza"),
+        (11, 2, "Los Fieles Difuntos"),
+        (11, 16,"Día de la Revolución"),
+        (12, 12,"Día de la Virgen de Guadalupe"),
+        (12, 25,"Navidad"),
+    ]
+    ARCHIVO_EVENTOS    = "eventos.json"
+    ARCHIVO_CONFIG     = "config_notificaciones.json"
+    ARCHIVO_HISTORIAL  = "historial_notificaciones.json"
+    ARCHIVO_CATEGORIAS = "categorias.json"
+    ARCHIVO_HORARIO    = "horario.json"
+    ARCHIVO_HORARIO_NOTAS = "horario_notas.json"
+    ARCHIVO_CONFIG_API = "config_api.json"
+
+    SCOPES_CLASSROOM = [
+        'https://www.googleapis.com/auth/classroom.courses',
+        'https://www.googleapis.com/auth/classroom.coursework.me'
+    ]
+    TOKEN_PICKLE_FILE = 'token_classroom.pickle'
+
+    @classmethod
+    def obtener_ruta_base(cls):
+        if os.name == 'nt':
+            base_dir = os.getenv('APPDATA', os.path.expanduser('~'))
+            app_dir = os.path.join(base_dir, "Proyecto Geminis")
+        else:
+            base_dir = os.path.expanduser('~')
+            app_dir = os.path.join(base_dir, ".agenda")
+        if not os.path.exists(app_dir):
+            os.makedirs(app_dir)
+        return app_dir
+
+    @classmethod
+    def obtener_ruta_eventos(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_EVENTOS)
+
+    @classmethod
+    def obtener_ruta_config(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_CONFIG)
+
+    @classmethod
+    def obtener_ruta_historial(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_HISTORIAL)
+
+    @classmethod
+    def obtener_ruta_categorias(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_CATEGORIAS)
+
+    @classmethod
+    def obtener_ruta_horario(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_HORARIO)
+
+    @classmethod
+    def obtener_ruta_horario_notas(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_HORARIO_NOTAS)
+
+    @classmethod
+    def obtener_ruta_config_api(cls):
+        return os.path.join(cls.obtener_ruta_base(), cls.ARCHIVO_CONFIG_API)
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("ChronoFlow")
+        self.root.geometry("1250x700")
+        self.root.configure(bg=THEME["bg_secondary"])
+        self.root.resizable(True, True)
+
+        config = self.cargar_configuracion_completa()
+        self.notification_mode = config.get("mode", "normal")
+        theme_name = config.get("theme", "light")
+        set_theme(theme_name)
+
+        self.notification_history = self.cargar_historial()
+        self.eventos_usuario = []
+        self.cargar_eventos_usuario()
+        self.categorias = self.cargar_categorias()
+
+        self.horario_items = []
+        self.cargar_horario()
+        self.horario_notes = self.cargar_horario_notas()
+        self.horario_text_notas = None
+
+        self.vista_actual = "mensual"
+        self.fecha_navegacion = datetime.now()
+        self.ano_actual = datetime.now().year
+        self.mes_actual = datetime.now().month
+
+        self._build_ui()
+        self.cambiar_vista(self.vista_actual)
+        self.actualizar_calendario()
+        self.start_notification_checker()
+
+    # --- Gemini API ---
+    def obtener_clave_gemini(self):
+        ruta = self.obtener_ruta_config_api()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                clave = data.get("gemini_api_key", "")
+                if clave:
+                    return clave
+        # Pedir clave
+        ventana = tk.Toplevel(self.root)
+        ventana.title("Configurar Gemini")
+        ventana.geometry("450x200")
+        ventana.configure(bg=THEME["bg_primary"])
+        ventana.transient(self.root)
+        ventana.grab_set()
+        tk.Label(ventana, text="Ingresa tu API Key de Gemini:", font=(THEME["font"], 11),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(pady=20)
+        entry = tk.Entry(ventana, width=50, font=(THEME["font"], 10))
+        entry.pack(pady=5)
+        def guardar():
+            clave = entry.get().strip()
+            if clave:
+                with open(ruta, "w", encoding="utf-8") as f:
+                    json.dump({"gemini_api_key": clave}, f)
+                ventana.destroy()
+            else:
+                messagebox.showerror("Error", "La clave no puede estar vacía", parent=ventana)
+        tk.Button(ventana, text="Guardar", command=guardar,
+                  bg=THEME["accent"], fg=THEME["accent_text"], padx=10, pady=5).pack(pady=10)
+        self.root.wait_window(ventana)
+        # Volver a leer
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data.get("gemini_api_key", "")
+        return ""
+
+    def consultar_gemini(self, evento):
+        api_key = self.obtener_clave_gemini()
+        if not api_key:
+            return None, "No se configuró API Key de Gemini."
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+        prompt = f"""
+        Eres un asistente de productividad. Analiza la siguiente tarea y responde EXACTAMENTE en este formato de dos líneas:
+
+        PRIMERA LÍNEA: Tiempo estimado: [número] [minutos/horas]
+        SEGUNDA LÍNEA: Consejo: [una frase corta y motivadora para empezar, máximo 15 palabras]
+
+        Tarea: Título: "{evento.titulo}"
+        Descripción: "{evento.descripcion if evento.descripcion else 'Sin descripción'}"
+        Categoría: {evento.categoria}
+        """
+        headers = {"Content-Type": "application/json"}
+        data = {
+            "contents": [{
+                "parts": [{"text": prompt}]
+            }]
+        }
+        try:
+            response = requests.post(url, headers=headers, json=data)
+            response.raise_for_status()
+            result = response.json()
+            texto = result["candidates"][0]["content"]["parts"][0]["text"].strip()
+            lineas = texto.split('\n')
+            tiempo = lineas[0].replace("Tiempo estimado:", "").strip() if len(lineas) > 0 else "No disponible"
+            consejo = lineas[1].replace("Consejo:", "").strip() if len(lineas) > 1 else "¡Empieza ahora!"
+            return tiempo, consejo
+        except Exception as e:
+            return None, f"Error en la API: {str(e)}"
+
+    def mostrar_empujon_gemini(self, evento):
+        ventana_espera = tk.Toplevel(self.root)
+        ventana_espera.title("Analizando")
+        ventana_espera.geometry("300x100")
+        ventana_espera.configure(bg=THEME["bg_primary"])
+        tk.Label(ventana_espera, text="Consultando a Gemini...", font=(THEME["font"], 11),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(pady=30)
+        ventana_espera.update()
+        tiempo, consejo = self.consultar_gemini(evento)
+        ventana_espera.destroy()
+        if tiempo is None:
+            messagebox.showerror("Error", f"No se pudo obtener respuesta:\n{consejo}")
+        else:
+            messagebox.showinfo("✨ Empujón de Gemini", 
+                                f"Actividad: {evento.titulo}\n\n⏱️ Tiempo estimado: {tiempo}\n\n💡 {consejo}\n\n¡Manos a la obra!")
+
+    # --- UI ---
+    def _build_ui(self):
+        topbar = tk.Frame(self.root, bg=THEME["bg_primary"],
+                          highlightbackground=THEME["border"], highlightthickness=1)
+        topbar.pack(fill=tk.X, side=tk.TOP)
+        inner_top = tk.Frame(topbar, bg=THEME["bg_primary"])
+        inner_top.pack(fill=tk.X, padx=20, pady=12)
+        self.menu_visible = tk.BooleanVar(value=True)
+        self.btn_toggle_menu = self._btn_outline(inner_top, "☰", self.toggle_menu)
+        self.btn_toggle_menu.pack(side=tk.LEFT, padx=5)
+        tk.Label(inner_top, text="Chrono", font=(THEME["font"], 15, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(side=tk.LEFT, padx=10)
+        tk.Label(inner_top, text=" Flow", font=(THEME["font"], 15),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).pack(side=tk.LEFT)
+        nav_right = tk.Frame(inner_top, bg=THEME["bg_primary"])
+        nav_right.pack(side=tk.RIGHT)
+        self.nav_frame = tk.Frame(nav_right, bg=THEME["bg_primary"])
+        self.nav_frame.pack(side=tk.RIGHT)
+        self.btn_prev = self._btn_outline(self.nav_frame, "‹", self.navegar_anterior, width=3)
+        self.btn_prev.pack(side=tk.LEFT, padx=2)
+        self.lbl_titulo_vista = tk.Label(self.nav_frame, text="", font=(THEME["font"], 12),
+                                         bg=THEME["bg_primary"], fg=THEME["text_primary"], width=18)
+        self.lbl_titulo_vista.pack(side=tk.LEFT)
+        self.btn_next = self._btn_outline(self.nav_frame, "›", self.navegar_siguiente, width=3)
+        self.btn_next.pack(side=tk.LEFT, padx=2)
+        self.main_paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL,
+                                         sashrelief=tk.RAISED, sashwidth=5,
+                                         bg=THEME["bg_secondary"])
+        self.main_paned.pack(fill=tk.BOTH, expand=True, padx=16, pady=8)
+        self.menu_frame = tk.Frame(self.main_paned, bg=THEME["bg_primary"],
+                                   relief=tk.RIDGE, bd=1, width=200)
+        self.main_paned.add(self.menu_frame, width=200, minsize=150)
+        self._crear_menu_lateral()
+        self.content_frame = tk.Frame(self.main_paned, bg=THEME["bg_secondary"])
+        self.main_paned.add(self.content_frame, stretch="always")
+        self.header_frame = tk.Frame(self.content_frame, bg=THEME["bg_secondary"])
+        self.dias_labels = []
+        dias_semana = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+        for i, dia in enumerate(dias_semana):
+            lbl = tk.Label(self.header_frame, text=dia.upper(),
+                           font=(THEME["font"], 9), fg=THEME["text_tertiary"],
+                           bg=THEME["bg_secondary"], anchor="center")
+            lbl.grid(row=0, column=i, sticky="ew", padx=2)
+            self.header_frame.grid_columnconfigure(i, weight=1)
+            self.dias_labels.append(lbl)
+        self.frame_calendario = tk.Frame(self.content_frame, bg=THEME["bg_secondary"])
+        self.frame_calendario.pack(fill=tk.BOTH, expand=True)
+
+    def _crear_menu_lateral(self):
+        for w in self.menu_frame.winfo_children():
+            w.destroy()
+        tk.Label(self.menu_frame, text="MENÚ", font=(THEME["font"], 12, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["accent"]).pack(pady=10)
+        botones = [
+            ("📅 Mensual", lambda: self.cambiar_vista("mensual")),
+            ("📆 Semanal", lambda: self.cambiar_vista("semanal")),
+            ("📅 Anual", lambda: self.cambiar_vista("anual")),
+            ("⏰ Horario", lambda: self.cambiar_vista("horario")),
+            ("📂 Por Categoría", lambda: self.cambiar_vista("categoria")),
+            ("📋 Agenda", lambda: self.cambiar_vista("agenda")),
+            ("🔄 Sync Classroom", self.sincronizar_classroom),
+            ("🏷️ Filtrar", self.abrir_filtro_categorias),
+            ("📊 Estadísticas", self.mostrar_estadisticas),
+            ("⚙️ Configuración", self.abrir_configuracion),
+            ("❌ Salir", self.root.quit)
+        ]
+        for texto, comando in botones:
+            btn = tk.Button(self.menu_frame, text=texto, command=comando,
+                            font=(THEME["font"], 10), anchor="w",
+                            bg=THEME["bg_primary"], fg=THEME["text_primary"],
+                            activebackground=THEME["bg_hover"],
+                            relief=tk.FLAT, bd=0, padx=15, pady=8, cursor="hand2")
+            btn.pack(fill=tk.X, pady=2)
+            btn.bind("<Enter>", lambda e, b=btn: b.config(bg=THEME["bg_hover"]))
+            btn.bind("<Leave>", lambda e, b=btn: b.config(bg=THEME["bg_primary"]))
+
+    def mostrar_estadisticas(self):
+        DialogoEstadisticas(self.root, self)
+
+    def toggle_menu(self):
+        if self.menu_visible.get():
+            self.main_paned.remove(self.menu_frame)
+            self.menu_visible.set(False)
+        else:
+            self.main_paned.add(self.menu_frame, width=200, minsize=150, before=self.content_frame)
+            self.menu_visible.set(True)
+
+    def cambiar_vista(self, vista):
+        self.vista_actual = vista
+        if vista == "anual" or vista == "horario" or vista == "categoria" or vista == "agenda":
+            self.header_frame.pack_forget()
+            self.btn_prev.config(state=tk.DISABLED)
+            self.btn_next.config(state=tk.DISABLED)
+        else:
+            self.header_frame.pack(fill=tk.X, pady=(0, 8))
+            self.btn_prev.config(state=tk.NORMAL)
+            self.btn_next.config(state=tk.NORMAL)
+        self.actualizar_calendario()
+
+    def navegar_anterior(self):
+        if self.vista_actual == "mensual":
+            self.mes_anterior()
+        elif self.vista_actual == "semanal":
+            self.fecha_navegacion -= timedelta(days=7)
+            self.actualizar_calendario()
+        elif self.vista_actual == "anual":
+            self.ano_actual -= 1
+            self.actualizar_calendario()
+
+    def navegar_siguiente(self):
+        if self.vista_actual == "mensual":
+            self.mes_siguiente()
+        elif self.vista_actual == "semanal":
+            self.fecha_navegacion += timedelta(days=7)
+            self.actualizar_calendario()
+        elif self.vista_actual == "anual":
+            self.ano_actual += 1
+            self.actualizar_calendario()
+
+    def mes_anterior(self):
+        if self.mes_actual == 1:
+            self.mes_actual = 12
+            self.ano_actual -= 1
+        else:
+            self.mes_actual -= 1
+        self.actualizar_calendario()
+
+    def mes_siguiente(self):
+        if self.mes_actual == 12:
+            self.mes_actual = 1
+            self.ano_actual += 1
+        else:
+            self.mes_actual += 1
+        self.actualizar_calendario()
+
+    # --- Lógica de eventos ---
+    def obtener_eventos_para_fecha(self, fecha_str):
+        usuario = [ev for ev in self.eventos_usuario if ev.incluye_fecha(fecha_str)]
+        festivos = self.obtener_festivos_para_año(self.ano_actual)
+        festivos = [ev for ev in festivos if ev.incluye_fecha(fecha_str)]
+        todos = usuario + festivos
+        todos.sort(key=lambda e: (e.hora == "", e.hora))
+        return todos
+
+    def obtener_todos_eventos_dia(self, fecha_str):
+        return self.obtener_eventos_para_fecha(fecha_str)
+
+    def obtener_festivos_para_año(self, año):
+        festivos = []
+        for mes, dia, nombre in self.FESTIVOS_FIJOS:
+            try:
+                fecha = date(año, mes, dia)
+                festivos.append(Evento(nombre, fecha.isoformat(), None, "", "Festivo",
+                                       es_festivo=True, color=THEME["festivo"], categoria="Festivo"))
+            except ValueError:
+                continue
+        return festivos
+
+    def _texto_evento_corto(self, ev):
+        if ev.categoria == "Google Classroom" and ":" in ev.titulo:
+            curso = ev.titulo.split(":", 1)[0].strip()
+            if len(curso) > 20:
+                curso = curso[:17] + "..."
+            return f"{ev.hora if ev.hora else '·'}  📚 {curso}"
+        else:
+            titulo_corto = ev.titulo
+            if len(titulo_corto) > 25:
+                titulo_corto = titulo_corto[:22] + "..."
+            prio_mark = "⭐ " if ev.prioritario else ""
+            return f"{ev.hora if ev.hora else '·'}  {prio_mark}{titulo_corto}"
+
+    # --- Vistas ---
+    def actualizar_calendario(self):
+        for widget in self.frame_calendario.winfo_children():
+            widget.destroy()
+        if self.vista_actual == "mensual":
+            self.actualizar_calendario_mensual()
+        elif self.vista_actual == "semanal":
+            self.actualizar_calendario_semanal()
+        elif self.vista_actual == "anual":
+            self.actualizar_calendario_anual()
+        elif self.vista_actual == "horario":
+            self.actualizar_horario()
+        elif self.vista_actual == "categoria":
+            self.actualizar_vista_categoria()
+        elif self.vista_actual == "agenda":
+            self.actualizar_vista_agenda()
+
+    def actualizar_calendario_mensual(self):
+        meses_es = ["Enero","Febrero","Marzo","Abril","Mayo","Junio",
+                    "Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"]
+        self.lbl_titulo_vista.config(text=f"{meses_es[self.mes_actual-1]}  {self.ano_actual}")
+        hoy = date.today()
+        cal = calendar.monthcalendar(self.ano_actual, self.mes_actual)
+        self.celdas = {}
+        for fila in range(1, 7):
+            self.frame_calendario.grid_rowconfigure(fila, weight=1, uniform="row")
+        for col in range(7):
+            self.frame_calendario.grid_columnconfigure(col, weight=1, uniform="col")
+        for fila in range(1, 7):
+            for col in range(7):
+                frame_dia = tk.Frame(self.frame_calendario,
+                                     bg=THEME["bg_primary"],
+                                     highlightbackground=THEME["border"],
+                                     highlightthickness=1)
+                frame_dia.grid(row=fila, column=col, sticky="nsew", padx=2, pady=2)
+                lbl_num = tk.Label(frame_dia, text="", font=(THEME["font"], 10),
+                                   bg=THEME["bg_primary"], fg=THEME["text_secondary"], anchor="nw")
+                lbl_num.pack(anchor="nw", padx=6, pady=(6, 2))
+                frame_eventos = tk.Frame(frame_dia, bg=THEME["bg_primary"])
+                frame_eventos.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 4))
+                for widget in (frame_dia, lbl_num, frame_eventos):
+                    widget.bind("<Button-1>", lambda e, f=fila, c=col: self.abrir_dia_celda(f, c))
+                    widget.config(cursor="hand2")
+                    widget.bind("<Enter>", lambda e, w=frame_dia: self.on_enter(w))
+                    widget.bind("<Leave>", lambda e, w=frame_dia: self.on_leave(w))
+                self.celdas[(fila, col)] = {
+                    "frame": frame_dia,
+                    "lbl_num": lbl_num,
+                    "frame_eventos": frame_eventos,
+                    "fecha": None,
+                    "is_today": False,
+                }
+        for fila, semana in enumerate(cal, start=1):
+            for col, dia in enumerate(semana):
+                if dia == 0: continue
+                fecha_str = f"{self.ano_actual}-{self.mes_actual:02d}-{dia:02d}"
+                celda = self.celdas[(fila, col)]
+                celda["fecha"] = fecha_str
+                es_hoy = (date(self.ano_actual, self.mes_actual, dia) == hoy)
+                celda["is_today"] = es_hoy
+                if es_hoy:
+                    celda["frame"].config(bg=THEME["bg_today"], highlightbackground=THEME["accent"], highlightthickness=2)
+                    celda["lbl_num"].config(bg=THEME["bg_today"], text=str(dia), fg=THEME["accent"],
+                                            font=(THEME["font"], 10, "bold"))
+                    celda["frame_eventos"].config(bg=THEME["bg_today"])
+                else:
+                    celda["lbl_num"].config(text=str(dia))
+                eventos_dia = self.obtener_todos_eventos_dia(fecha_str)
+                eventos_dia.sort(key=lambda e: (e.hora == "", e.hora))
+                for ev in eventos_dia[:2]:
+                    texto_corto = self._texto_evento_corto(ev)
+                    lbl_ev = tk.Label(celda["frame_eventos"], text=texto_corto, anchor="w",
+                                      font=(THEME["font"], 7), bg=ev.color, fg="white", cursor="hand2")
+                    lbl_ev.pack(anchor="w", fill=tk.X, pady=1, padx=2)
+                    lbl_ev.bind("<Button-1>", lambda e, f=fila, c=col: self.abrir_dia_celda(f, c))
+                if len(eventos_dia) > 2:
+                    lbl_mas = tk.Label(celda["frame_eventos"], text=f"+{len(eventos_dia)-2} más",
+                                       anchor="w", font=(THEME["font"], 7), bg=THEME["bg_primary"],
+                                       fg=THEME["text_tertiary"], cursor="hand2")
+                    lbl_mas.pack(anchor="w", padx=2, pady=1)
+                    lbl_mas.bind("<Button-1>", lambda e, f=fila, c=col: self.abrir_dia_celda(f, c))
+
+    def actualizar_calendario_semanal(self):
+        lunes = self.fecha_navegacion - timedelta(days=self.fecha_navegacion.weekday())
+        self.lbl_titulo_vista.config(text=f"Semana del {lunes.strftime('%d/%m/%Y')}")
+        self.celdas_semana = {}
+        for col in range(7):
+            fecha_dia = lunes + timedelta(days=col)
+            fecha_str = fecha_dia.strftime("%Y-%m-%d")
+            frame_dia = tk.Frame(self.frame_calendario,
+                                 bg=THEME["bg_primary"],
+                                 highlightbackground=THEME["border"],
+                                 highlightthickness=1)
+            frame_dia.grid(row=1, column=col, sticky="nsew", padx=2, pady=2)
+            self.frame_calendario.grid_rowconfigure(1, weight=1)
+            self.frame_calendario.grid_columnconfigure(col, weight=1)
+            tk.Label(frame_dia, text=f"{fecha_dia.strftime('%a %d')}",
+                     font=(THEME["font"], 9, "bold"), bg=THEME["bg_primary"],
+                     fg=THEME["text_primary"]).pack(anchor="nw", padx=6, pady=6)
+            frame_eventos = tk.Frame(frame_dia, bg=THEME["bg_primary"])
+            frame_eventos.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 4))
+            for w in (frame_dia, frame_eventos):
+                w.bind("<Button-1>", lambda e, f=fecha_str: self.abrir_dia_por_fecha(f))
+                w.config(cursor="hand2")
+            self.celdas_semana[col] = {"frame": frame_dia, "frame_eventos": frame_eventos, "fecha": fecha_str}
+        for col, celda in self.celdas_semana.items():
+            eventos_dia = self.obtener_todos_eventos_dia(celda["fecha"])
+            eventos_dia.sort(key=lambda e: (e.hora == "", e.hora))
+            for ev in eventos_dia[:3]:
+                texto_corto = self._texto_evento_corto(ev)
+                lbl_ev = tk.Label(celda["frame_eventos"], text=texto_corto, anchor="w",
+                                  font=(THEME["font"], 7), bg=ev.color, fg="white", cursor="hand2")
+                lbl_ev.pack(anchor="w", fill=tk.X, pady=1, padx=2)
+                lbl_ev.bind("<Button-1>", lambda e, f=celda["fecha"]: self.abrir_dia_por_fecha(f))
+            if len(eventos_dia) > 3:
+                lbl_mas = tk.Label(celda["frame_eventos"], text=f"+{len(eventos_dia)-3} más",
+                                   anchor="w", font=(THEME["font"], 7), bg=THEME["bg_primary"],
+                                   fg=THEME["text_tertiary"], cursor="hand2")
+                lbl_mas.pack(anchor="w", padx=2, pady=1)
+                lbl_mas.bind("<Button-1>", lambda e, f=celda["fecha"]: self.abrir_dia_por_fecha(f))
+
+    def actualizar_calendario_anual(self):
+        self.lbl_titulo_vista.config(text=f"Año {self.ano_actual}")
+        meses_es = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+                    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+        for i in range(12):
+            fila = i // 4 + 1
+            col = i % 4
+            mes = i + 1
+            frame_mes = tk.Frame(self.frame_calendario, bg=THEME["bg_primary"],
+                                 highlightbackground=THEME["border"], highlightthickness=1)
+            frame_mes.grid(row=fila, column=col, sticky="nsew", padx=6, pady=6)
+            self.frame_calendario.grid_rowconfigure(fila, weight=1)
+            self.frame_calendario.grid_columnconfigure(col, weight=1)
+            tk.Label(frame_mes, text=meses_es[i], font=(THEME["font"], 10, "bold"),
+                     bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="nw", padx=6, pady=4)
+            frame_eventos_mes = tk.Frame(frame_mes, bg=THEME["bg_primary"])
+            frame_eventos_mes.pack(fill=tk.BOTH, expand=True, padx=4, pady=2)
+            eventos_mes = []
+            for dia in range(1, calendar.monthrange(self.ano_actual, mes)[1] + 1):
+                fecha_str = f"{self.ano_actual}-{mes:02d}-{dia:02d}"
+                eventos_dia = self.obtener_todos_eventos_dia(fecha_str)
+                eventos_mes.extend(eventos_dia)
+            eventos_mes.sort(key=lambda e: (e.fecha_inicio, e.hora))
+            for ev in eventos_mes[:3]:
+                prio_mark = "⭐ " if ev.prioritario else ""
+                texto = f"{ev.hora if ev.hora else '·'} {prio_mark}{ev.titulo}"
+                lbl = tk.Label(frame_eventos_mes, text=texto, anchor="w", font=(THEME["font"], 7),
+                               bg=THEME["bg_primary"], fg=ev.color, cursor="hand2")
+                lbl.pack(anchor="w", pady=1)
+                lbl.bind("<Button-1>", lambda e, a=self.ano_actual, m=mes: self.ir_a_mes(a, m))
+            if len(eventos_mes) > 3:
+                tk.Label(frame_eventos_mes, text=f"+{len(eventos_mes)-3} más", anchor="w",
+                         font=(THEME["font"], 7), bg=THEME["bg_primary"], fg=THEME["text_tertiary"],
+                         cursor="hand2").pack(anchor="w", pady=1)
+            frame_mes.bind("<Button-1>", lambda e, a=self.ano_actual, m=mes: self.ir_a_mes(a, m))
+            for child in frame_mes.winfo_children():
+                child.bind("<Button-1>", lambda e, a=self.ano_actual, m=mes: self.ir_a_mes(a, m))
+
+    def ir_a_mes(self, año, mes):
+        self.ano_actual = año
+        self.mes_actual = mes
+        self.vista_actual = "mensual"
+        self.cambiar_vista("mensual")
+
+    # ----- Horario -----
+    def actualizar_horario(self):
+        self.lbl_titulo_vista.config(text="Horario Semanal Fijo")
+        for widget in self.frame_calendario.winfo_children():
+            widget.destroy()
+
+        paned = tk.PanedWindow(self.frame_calendario, orient=tk.HORIZONTAL,
+                               sashrelief=tk.RAISED, sashwidth=5,
+                               bg=THEME["bg_secondary"])
+        paned.pack(fill=tk.BOTH, expand=True)
+
+        left_frame = tk.Frame(paned, bg=THEME["bg_secondary"])
+        paned.add(left_frame, width=800, stretch="always")
+
+        canvas = tk.Canvas(left_frame, bg=THEME["bg_secondary"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(left_frame, orient=tk.VERTICAL, command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=THEME["bg_secondary"])
+        scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        dias = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+        for col, dia in enumerate(dias):
+            lbl = tk.Label(scrollable_frame, text=dia, font=(THEME["font"], 9, "bold"),
+                           bg=THEME["bg_tertiary"], fg=THEME["text_primary"],
+                           relief=tk.RIDGE, padx=4, pady=4)
+            lbl.grid(row=0, column=col+1, sticky="nsew", padx=1, pady=1)
+
+        self.horario_celdas = {}
+        for hora in range(24):
+            lbl_hora = tk.Label(scrollable_frame, text=f"{hora:02d}:00", font=(THEME["font"], 8),
+                                bg=THEME["bg_tertiary"], fg=THEME["text_primary"],
+                                relief=tk.RIDGE, padx=4, pady=4)
+            lbl_hora.grid(row=hora+1, column=0, sticky="nsew", padx=1, pady=1)
+
+            for col in range(7):
+                dia = col
+                item = self.obtener_horario_item(dia, hora)
+                color_fondo = item.color if item else THEME["bg_primary"]
+                texto = item.titulo if item else ""
+                frame_celda = tk.Frame(scrollable_frame, bg=color_fondo, relief=tk.RIDGE, bd=1)
+                frame_celda.grid(row=hora+1, column=col+1, sticky="nsew", padx=1, pady=1)
+                lbl_titulo = tk.Label(frame_celda, text=texto, anchor="w",
+                                      font=(THEME["font"], 8), bg=color_fondo,
+                                      fg="white" if item else THEME["text_primary"])
+                lbl_titulo.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
+                for w in (frame_celda, lbl_titulo):
+                    w.bind("<Button-1>", lambda e, d=dia, h=hora: self.abrir_dialogo_horario(d, h))
+                    w.config(cursor="hand2")
+                self.horario_celdas[(dia, hora)] = {"frame": frame_celda, "label": lbl_titulo, "item": item}
+
+        scrollable_frame.grid_columnconfigure(0, weight=0)
+        for col in range(7):
+            scrollable_frame.grid_columnconfigure(col+1, weight=1, minsize=100)
+        for hora in range(24):
+            scrollable_frame.grid_rowconfigure(hora+1, weight=1)
+
+        right_frame = tk.Frame(paned, bg=THEME["bg_primary"], relief=tk.RIDGE, bd=1)
+        paned.add(right_frame, width=300, stretch="never")
+
+        tk.Label(right_frame, text="Notas",
+                 font=(THEME["font"], 10, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="nw", padx=8, pady=6)
+
+        text_frame = tk.Frame(right_frame, bg=THEME["bg_primary"])
+        text_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        self.horario_text_notas = tk.Text(text_frame, wrap=tk.WORD,
+                                          font=(THEME["font"], 10),
+                                          bg=THEME["bg_secondary"],
+                                          fg=THEME["text_primary"],
+                                          relief=tk.FLAT, bd=0,
+                                          insertbackground=THEME["text_primary"],
+                                          padx=6, pady=6)
+        scroll_notas = tk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.horario_text_notas.yview)
+        self.horario_text_notas.config(yscrollcommand=scroll_notas.set)
+        self.horario_text_notas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_notas.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.horario_text_notas.insert("1.0", self.horario_notes)
+
+        after_id = None
+        def auto_guardar(event=None):
+            if self.horario_text_notas:
+                texto = self.horario_text_notas.get("1.0", tk.END).rstrip("\n")
+                self.guardar_horario_notas(texto)
+                self.horario_notes = texto
+
+        def on_text_change(event=None):
+            nonlocal after_id
+            if after_id:
+                self.root.after_cancel(after_id)
+            after_id = self.root.after(2000, auto_guardar)
+
+        self.horario_text_notas.bind("<KeyRelease>", on_text_change)
+
+        def on_closing():
+            if self.horario_text_notas:
+                auto_guardar()
+            self.root.destroy()
+        self.root.protocol("WM_DELETE_WINDOW", on_closing)
+
+        btn_guardar = tk.Button(right_frame, text="Guardar notas",
+                                command=auto_guardar,
+                                font=(THEME["font"], 9),
+                                bg=THEME["accent"], fg=THEME["accent_text"],
+                                activebackground=THEME["accent_hover"],
+                                relief=tk.FLAT, padx=8, pady=4, cursor="hand2")
+        btn_guardar.pack(anchor="e", padx=8, pady=(0, 8))
+
+    # ----- Categoría -----
+    def actualizar_vista_categoria(self):
+        self.lbl_titulo_vista.config(text="Eventos por Categoría")
+        for widget in self.frame_calendario.winfo_children():
+            widget.destroy()
+
+        COLORES_CAT = [
+            "#2A9D8F", "#378ADD", "#E67E55", "#D4537E",
+            "#7F77DD", "#888780", "#BA7517", "#639922"
+        ]
+
+        canvas = tk.Canvas(self.frame_calendario, bg=THEME["bg_secondary"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(self.frame_calendario, orient=tk.VERTICAL, command=canvas.yview)
+        scrollable = tk.Frame(canvas, bg=THEME["bg_secondary"])
+        scrollable.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scrollable, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        categorias_dict = {}
+        for ev in self.eventos_usuario:
+            cat = ev.categoria or "General"
+            categorias_dict.setdefault(cat, []).append(ev)
+
+        if not categorias_dict:
+            tk.Label(scrollable, text="No hay eventos registrados.",
+                     font=(THEME["font"], 12), bg=THEME["bg_secondary"],
+                     fg=THEME["text_secondary"]).pack(pady=40)
+            return
+
+        for idx, (cat, eventos) in enumerate(sorted(categorias_dict.items())):
+            color_cat = COLORES_CAT[idx % len(COLORES_CAT)]
+            eventos_ordenados = sorted(eventos, key=lambda e: (e.fecha_inicio, e.hora))
+
+            sec_frame = tk.Frame(scrollable, bg=THEME["bg_primary"],
+                                 highlightbackground=THEME["border"], highlightthickness=1)
+            sec_frame.pack(fill=tk.X, padx=16, pady=(12, 0))
+
+            header = tk.Frame(sec_frame, bg=color_cat)
+            header.pack(fill=tk.X)
+            tk.Label(header, text=f"  {cat}  ({len(eventos)} evento{'s' if len(eventos) != 1 else ''})",
+                     font=(THEME["font"], 11, "bold"),
+                     bg=color_cat, fg="#FFFFFF", anchor="w").pack(side=tk.LEFT, padx=8, pady=6)
+
+            for ev in eventos_ordenados:
+                bg_ev = THEME["bg_primary"]
+                if THEME.get("bg_primary") == "#1E1E1E":
+                    bg_ev = "#3D3510" if ev.prioritario else THEME["bg_primary"]
+                else:
+                    bg_ev = "#FFF8E1" if ev.prioritario else THEME["bg_primary"]
+
+                ev_frame = tk.Frame(sec_frame, bg=bg_ev,
+                                    highlightbackground=THEME["border"], highlightthickness=1,
+                                    cursor="hand2")
+                ev_frame.pack(fill=tk.X, padx=2, pady=2)
+
+                tk.Frame(ev_frame, bg=ev.color, width=5).pack(side=tk.LEFT, fill=tk.Y)
+
+                info_frame = tk.Frame(ev_frame, bg=bg_ev)
+                info_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=8, pady=6)
+
+                titulo_txt = ("⭐ " if ev.prioritario else "") + ev.titulo
+                lbl_titulo = tk.Label(info_frame, text=titulo_txt,
+                                      font=(THEME["font"], 10, "bold" if ev.prioritario else "normal"),
+                                      bg=bg_ev, fg=THEME["text_primary"], anchor="w")
+                lbl_titulo.pack(anchor="w")
+
+                detalle = f"📅 {datetime.strptime(ev.fecha_inicio, '%Y-%m-%d').strftime('%d/%m/%Y')}"
+                if ev.fecha_fin and ev.fecha_fin != ev.fecha_inicio:
+                    detalle += f" → {datetime.strptime(ev.fecha_fin, '%Y-%m-%d').strftime('%d/%m/%Y')}"
+                if ev.hora:
+                    detalle += f"  🕐 {ev.hora}"
+                if ev.descripcion:
+                    detalle += f"  —  {ev.descripcion}"
+                tk.Label(info_frame, text=detalle, font=(THEME["font"], 8),
+                         bg=bg_ev, fg=THEME["text_secondary"], anchor="w").pack(anchor="w")
+
+                prio_text = "★ Prioritario" if ev.prioritario else "☆ Marcar prioridad"
+                prio_color = "#F5A623" if ev.prioritario else THEME["text_tertiary"]
+                btn_prio = tk.Button(ev_frame, text=prio_text,
+                                     font=(THEME["font"], 8),
+                                     bg=bg_ev, fg=prio_color,
+                                     activebackground=bg_ev, activeforeground="#F5A623",
+                                     relief=tk.FLAT, bd=0, cursor="hand2",
+                                     command=lambda e=ev: self.toggle_prioritario(e))
+                btn_prio.pack(side=tk.RIGHT, padx=8)
+
+                btn_gemini = tk.Button(ev_frame, text="✨ Empujón", font=(THEME["font"], 8),
+                                       bg=bg_ev, fg=THEME["accent"],
+                                       activebackground=bg_ev,
+                                       relief=tk.FLAT, bd=0, cursor="hand2",
+                                       command=lambda e=ev: self.mostrar_empujon_gemini(e))
+                btn_gemini.pack(side=tk.RIGHT, padx=4)
+
+                for w in (ev_frame, info_frame, lbl_titulo):
+                    w.bind("<Button-1>", lambda e, fecha=ev.fecha_inicio: self.abrir_dia_por_fecha(fecha))
+
+    # ----- Agenda -----
+    def actualizar_vista_agenda(self):
+        self.lbl_titulo_vista.config(text="Agenda")
+
+        toolbar = tk.Frame(self.frame_calendario, bg=THEME["bg_primary"])
+        toolbar.pack(fill=tk.X, pady=(0, 8))
+
+        tk.Label(toolbar, text="🔍", font=(THEME["font"], 11),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).pack(side=tk.LEFT, padx=(0, 4))
+        self._agenda_buscar_var = tk.StringVar()
+        entry_buscar = tk.Entry(toolbar, textvariable=self._agenda_buscar_var,
+                                font=(THEME["font"], 10), bg=THEME["bg_secondary"],
+                                fg=THEME["text_primary"], relief=tk.FLAT, bd=0,
+                                highlightbackground=THEME["border"], highlightthickness=1, width=22)
+        entry_buscar.pack(side=tk.LEFT, ipady=5, padx=(0, 12))
+
+        tk.Label(toolbar, text="Categoría:", font=(THEME["font"], 9),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).pack(side=tk.LEFT)
+        self._agenda_cat_var = tk.StringVar(value="Todas")
+        cats = ["Todas"] + sorted(self.categorias)
+        combo_cat = ttk.Combobox(toolbar, textvariable=self._agenda_cat_var,
+                                 values=cats, state="readonly", width=14,
+                                 font=(THEME["font"], 9))
+        combo_cat.pack(side=tk.LEFT, padx=(4, 12))
+
+        tk.Label(toolbar, text="Período:", font=(THEME["font"], 9),
+                 bg=THEME["bg_primary"], fg=THEME["text_secondary"]).pack(side=tk.LEFT)
+        self._agenda_periodo_var = tk.StringVar(value="Próximos 30 días")
+        periodos = ["Hoy", "Esta semana", "Próximos 30 días", "Próximos 90 días", "Todo el año", "Todos"]
+        combo_per = ttk.Combobox(toolbar, textvariable=self._agenda_periodo_var,
+                                 values=periodos, state="readonly", width=16,
+                                 font=(THEME["font"], 9))
+        combo_per.pack(side=tk.LEFT, padx=(4, 12))
+
+        self._agenda_prio_var = tk.BooleanVar(value=False)
+        chk_prio = tk.Checkbutton(toolbar, text="⭐ Solo prioritarios",
+                                  variable=self._agenda_prio_var,
+                                  font=(THEME["font"], 9),
+                                  bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                                  activebackground=THEME["bg_primary"],
+                                  selectcolor=THEME["bg_secondary"],
+                                  cursor="hand2")
+        chk_prio.pack(side=tk.LEFT, padx=(0, 12))
+
+        btn_aplicar = tk.Button(toolbar, text="Aplicar",
+                                command=lambda: self._refrescar_agenda(lista_frame, scroll_canvas),
+                                font=(THEME["font"], 9),
+                                bg=THEME["accent"], fg=THEME["accent_text"],
+                                activebackground=THEME["accent_hover"],
+                                relief=tk.FLAT, bd=0, padx=10, pady=4, cursor="hand2")
+        btn_aplicar.pack(side=tk.LEFT)
+
+        container = tk.Frame(self.frame_calendario, bg=THEME["bg_primary"],
+                             highlightbackground=THEME["border"], highlightthickness=1)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        scroll_canvas = tk.Canvas(container, bg=THEME["bg_primary"],
+                                  highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(container, orient=tk.VERTICAL,
+                                 command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        lista_frame = tk.Frame(scroll_canvas, bg=THEME["bg_primary"])
+        win_id = scroll_canvas.create_window((0, 0), window=lista_frame, anchor="nw")
+
+        def _refrescar_agenda(lista_frame, scroll_canvas):
+            for w in lista_frame.winfo_children():
+                w.destroy()
+
+            hoy = date.today()
+            periodo = self._agenda_periodo_var.get()
+            cat_filtro = self._agenda_cat_var.get()
+            buscar = self._agenda_buscar_var.get().strip().lower()
+            solo_prio = self._agenda_prio_var.get()
+
+            if periodo == "Hoy":
+                fecha_inicio = hoy
+                fecha_fin = hoy
+            elif periodo == "Esta semana":
+                fecha_inicio = hoy
+                fecha_fin = hoy + timedelta(days=6 - hoy.weekday())
+            elif periodo == "Próximos 30 días":
+                fecha_inicio = hoy
+                fecha_fin = hoy + timedelta(days=30)
+            elif periodo == "Próximos 90 días":
+                fecha_inicio = hoy
+                fecha_fin = hoy + timedelta(days=90)
+            elif periodo == "Todo el año":
+                fecha_inicio = date(hoy.year, 1, 1)
+                fecha_fin = date(hoy.year, 12, 31)
+            else:  # "Todos"
+                fecha_inicio = date(2000, 1, 1)
+                fecha_fin = date(2099, 12, 31)
+
+            eventos_filtrados = []
+            for ev in self.eventos_usuario:
+                try:
+                    ev_fecha = datetime.strptime(ev.fecha_inicio, "%Y-%m-%d").date()
+                except:
+                    continue
+                if not (fecha_inicio <= ev_fecha <= fecha_fin):
+                    continue
+                if cat_filtro != "Todas" and ev.categoria != cat_filtro:
+                    continue
+                if buscar and buscar not in ev.titulo.lower() and buscar not in ev.descripcion.lower():
+                    continue
+                if solo_prio and not ev.prioritario:
+                    continue
+                eventos_filtrados.append((ev_fecha, ev))
+
+            eventos_filtrados.sort(key=lambda x: (x[0], x[1].hora or ""))
+
+            if not eventos_filtrados:
+                tk.Label(lista_frame, text="No hay eventos que coincidan con los filtros.",
+                         font=(THEME["font"], 11), bg=THEME["bg_primary"],
+                         fg=THEME["text_tertiary"]).pack(pady=40)
+                scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+                return
+
+            meses_es = ["Enero","Febrero","Marzo","Abril","Mayo","Junio",
+                        "Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"]
+            dias_es = ["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"]
+
+            fecha_anterior = None
+            for ev_fecha, ev in eventos_filtrados:
+                if ev_fecha != fecha_anterior:
+                    fecha_anterior = ev_fecha
+                    if ev_fecha == hoy:
+                        dia_str = "Hoy"
+                    elif ev_fecha == hoy + timedelta(days=1):
+                        dia_str = "Mañana"
+                    else:
+                        dia_str = dias_es[ev_fecha.weekday()]
+                    fecha_completa = f"{ev_fecha.day} de {meses_es[ev_fecha.month-1]} {ev_fecha.year}"
+
+                    sep_frame = tk.Frame(lista_frame, bg=THEME["bg_primary"])
+                    sep_frame.pack(fill=tk.X, padx=16, pady=(14, 2))
+                    tk.Label(sep_frame, text=dia_str, font=(THEME["font"], 12, "bold"),
+                             bg=THEME["bg_primary"], fg=THEME["accent"]).pack(side=tk.LEFT)
+                    tk.Label(sep_frame, text=f"  {fecha_completa}", font=(THEME["font"], 10),
+                             bg=THEME["bg_primary"], fg=THEME["text_secondary"]).pack(side=tk.LEFT)
+                    tk.Frame(lista_frame, bg=THEME["border"], height=1).pack(fill=tk.X, padx=16, pady=(2, 4))
+
+                card = tk.Frame(lista_frame, bg=THEME["bg_secondary"],
+                                highlightbackground=THEME["border"], highlightthickness=1,
+                                cursor="hand2")
+                card.pack(fill=tk.X, padx=16, pady=3)
+
+                bar = tk.Frame(card, bg=ev.color, width=5)
+                bar.pack(side=tk.LEFT, fill=tk.Y)
+
+                content = tk.Frame(card, bg=THEME["bg_secondary"])
+                content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=12, pady=8)
+
+                top_row = tk.Frame(content, bg=THEME["bg_secondary"])
+                top_row.pack(fill=tk.X)
+
+                hora_str = ev.hora if ev.hora else "--:--"
+                tk.Label(top_row, text=hora_str, font=(THEME["font"], 11, "bold"),
+                         bg=THEME["bg_secondary"], fg=THEME["accent"],
+                         width=6, anchor="w").pack(side=tk.LEFT)
+
+                titulo_txt = ("⭐ " if ev.prioritario else "") + ev.titulo
+                tk.Label(top_row, text=titulo_txt, font=(THEME["font"], 11, "bold"),
+                         bg=THEME["bg_secondary"], fg=THEME["text_primary"],
+                         anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                tk.Label(top_row, text=f" {ev.categoria} ", font=(THEME["font"], 8),
+                         bg=ev.color, fg="#FFFFFF", padx=4, pady=1).pack(side=tk.RIGHT, padx=(4, 0))
+
+                if ev.descripcion or ev.nota:
+                    bot_row = tk.Frame(content, bg=THEME["bg_secondary"])
+                    bot_row.pack(fill=tk.X, pady=(2, 0))
+                    detalle = ev.descripcion
+                    if ev.nota:
+                        detalle += (("  —  " + ev.nota[:60] + ("…" if len(ev.nota) > 60 else ""))
+                                    if detalle else ev.nota[:60] + ("…" if len(ev.nota) > 60 else ""))
+                    tk.Label(bot_row, text=detalle, font=(THEME["font"], 9),
+                             bg=THEME["bg_secondary"], fg=THEME["text_secondary"],
+                             anchor="w", wraplength=600, justify=tk.LEFT).pack(side=tk.LEFT)
+
+                if ev.reunion_link:
+                    link_frame = tk.Frame(content, bg=THEME["bg_secondary"])
+                    link_frame.pack(fill=tk.X, pady=(4, 0))
+                    tk.Label(link_frame, text="🔗 ", font=(THEME["font"], 8),
+                             bg=THEME["bg_secondary"], fg=THEME["accent"]).pack(side=tk.LEFT)
+                    link_label = tk.Label(link_frame, text=ev.reunion_link[:50] + ("..." if len(ev.reunion_link) > 50 else ""),
+                                          font=(THEME["font"], 8, "underline"), fg=THEME["accent"], cursor="hand2",
+                                          bg=THEME["bg_secondary"])
+                    link_label.pack(side=tk.LEFT)
+                    link_label.bind("<Button-1>", lambda e, url=ev.reunion_link: webbrowser.open(url))
+
+                btn_gemini = tk.Button(content, text="✨ Empujón", font=(THEME["font"], 8),
+                                       bg=THEME["bg_secondary"], fg=THEME["accent"],
+                                       relief=tk.FLAT, bd=0, cursor="hand2",
+                                       command=lambda e=ev: self.mostrar_empujon_gemini(e))
+                btn_gemini.pack(side=tk.BOTTOM, anchor="e", padx=4, pady=2)
+
+                for w in (card, bar, content, top_row):
+                    w.bind("<Button-1>", lambda e, f=ev.fecha_inicio: self.abrir_dia_por_fecha(f))
+                card.bind("<Enter>", lambda e, c=card: c.config(bg=THEME["bg_hover"]))
+                card.bind("<Leave>", lambda e, c=card: c.config(bg=THEME["bg_secondary"]))
+
+            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+        self._refrescar_agenda = _refrescar_agenda
+        self._refrescar_agenda(lista_frame, scroll_canvas)
+
+        def _on_configure(e):
+            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+        def _on_canvas_resize(e):
+            scroll_canvas.itemconfig(win_id, width=e.width)
+        lista_frame.bind("<Configure>", _on_configure)
+        scroll_canvas.bind("<Configure>", _on_canvas_resize)
+
+        def _on_mousewheel(e):
+            scroll_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        scroll_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        entry_buscar.bind("<Return>", lambda e: self._refrescar_agenda(lista_frame, scroll_canvas))
+
+    # --- Métodos auxiliares ---
+    def abrir_dia_celda(self, fila, col):
+        if self.vista_actual == "mensual" and hasattr(self, 'celdas') and (fila, col) in self.celdas:
+            fecha_str = self.celdas[(fila, col)]["fecha"]
+            if fecha_str:
+                DialogoDia(self.root, fecha_str, self)
+
+    def abrir_dia_por_fecha(self, fecha_str):
+        DialogoDia(self.root, fecha_str, self)
+
+    def abrir_dialogo_horario(self, dia, hora):
+        item = self.obtener_horario_item(dia, hora)
+        DialogoHorario(self.root, dia, hora, item, self)
+
+    def on_enter(self, widget):
+        if hasattr(self, 'celdas'):
+            celda_data = next((v for v in self.celdas.values() if v["frame"] == widget), None)
+            if celda_data and celda_data.get("is_today"):
+                return
+        widget.config(bg=THEME["bg_hover"], highlightbackground=THEME["accent"])
+        for child in widget.winfo_children():
+            try:
+                child.config(bg=THEME["bg_hover"])
+            except:
+                pass
+
+    def on_leave(self, widget):
+        if hasattr(self, 'celdas'):
+            celda_data = next((v for v in self.celdas.values() if v["frame"] == widget), None)
+            is_today = celda_data.get("is_today", False) if celda_data else False
+            bg = THEME["bg_today"] if is_today else THEME["bg_primary"]
+        else:
+            bg = THEME["bg_primary"]
+        widget.config(bg=bg, highlightbackground=THEME["border"])
+        for child in widget.winfo_children():
+            try:
+                child.config(bg=bg)
+            except:
+                pass
+
+    def toggle_prioritario(self, evento):
+        evento.prioritario = not evento.prioritario
+        self.guardar_eventos_usuario()
+        self.actualizar_calendario()
+
+    # --- CRUD eventos ---
+    def agregar_evento_usuario(self, titulo, fecha_inicio, fecha_fin, hora, descripcion,
+                               color, nota, categoria, prioritario,
+                               contacto_nombre, contacto_telefono, reunion_link):
+        nuevo = Evento(titulo, fecha_inicio, fecha_fin, hora, descripcion,
+                       es_festivo=False, color=color, nota=nota, categoria=categoria,
+                       prioritario=prioritario,
+                       contacto_nombre=contacto_nombre,
+                       contacto_telefono=contacto_telefono,
+                       reunion_link=reunion_link)
+        self.eventos_usuario.append(nuevo)
+        self.guardar_eventos_usuario()
+        self.agregar_categoria(categoria)
+        self.actualizar_calendario()
+
+    def actualizar_evento_usuario(self, evento_original, nuevo_titulo, nueva_fecha_inicio, nueva_fecha_fin,
+                                  nueva_hora, nueva_desc, nuevo_color, nueva_nota, nueva_categoria, nuevo_prioritario,
+                                  nuevo_contacto_nombre, nuevo_contacto_telefono, nuevo_reunion_link):
+        evento_original.titulo = nuevo_titulo
+        evento_original.fecha_inicio = nueva_fecha_inicio
+        evento_original.fecha_fin = nueva_fecha_fin
+        evento_original.hora = nueva_hora
+        evento_original.descripcion = nueva_desc
+        evento_original.color = nuevo_color
+        evento_original.nota = nueva_nota
+        evento_original.categoria = nueva_categoria
+        evento_original.prioritario = nuevo_prioritario
+        evento_original.contacto_nombre = nuevo_contacto_nombre
+        evento_original.contacto_telefono = nuevo_contacto_telefono
+        evento_original.reunion_link = nuevo_reunion_link
+        self.guardar_eventos_usuario()
+        self.agregar_categoria(nueva_categoria)
+        self.actualizar_calendario()
+
+    def eliminar_evento_usuario(self, evento):
+        if evento in self.eventos_usuario:
+            self.eventos_usuario.remove(evento)
+            self.guardar_eventos_usuario()
+            self.actualizar_calendario()
+
+    def cargar_eventos_usuario(self):
+        ruta = self.obtener_ruta_eventos()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+                self.eventos_usuario = [Evento.from_dict(d) for d in datos if not d.get("es_festivo", False)]
+        else:
+            self.eventos_usuario = []
+
+    def guardar_eventos_usuario(self):
+        ruta = self.obtener_ruta_eventos()
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump([ev.to_dict() for ev in self.eventos_usuario], f, indent=4, ensure_ascii=False)
+
+    # --- Categorías ---
+    def cargar_categorias(self):
+        ruta = self.obtener_ruta_categorias()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return ["General", "Trabajo", "Personal", "Estudio"]
+
+    def guardar_categorias(self):
+        ruta = self.obtener_ruta_categorias()
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(self.categorias, f, indent=4)
+
+    def agregar_categoria(self, cat):
+        if cat and cat not in self.categorias:
+            self.categorias.append(cat)
+            self.guardar_categorias()
+
+    # --- Filtro y configuración ---
+    def abrir_filtro_categorias(self):
+        ventana = tk.Toplevel(self.root)
+        ventana.title("Filtrar por categorías")
+        ventana.geometry("500x550")
+        ventana.configure(bg=THEME["bg_primary"])
+        ventana.transient(self.root)
+        ventana.grab_set()
+
+        tk.Label(ventana, text="Selecciona una o más categorías",
+                 font=(THEME["font"], 12, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(pady=(15, 5))
+
+        canvas_frame = tk.Frame(ventana, bg=THEME["bg_primary"])
+        canvas_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=5)
+        canvas = tk.Canvas(canvas_frame, bg=THEME["bg_primary"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(canvas_frame, orient=tk.VERTICAL, command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=THEME["bg_primary"])
+        scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        check_vars = {}
+        for cat in sorted(self.categorias):
+            var = tk.BooleanVar()
+            chk = tk.Checkbutton(scrollable_frame, text=cat, variable=var,
+                                 bg=THEME["bg_primary"], fg=THEME["text_primary"],
+                                 activebackground=THEME["bg_primary"],
+                                 selectcolor=THEME["bg_primary"],
+                                 font=(THEME["font"], 10))
+            chk.pack(anchor="w", pady=2)
+            check_vars[cat] = var
+
+        tk.Label(ventana, text="Eventos encontrados:",
+                 font=(THEME["font"], 10, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="w", padx=20, pady=(15, 5))
+
+        result_listbox = tk.Listbox(ventana, height=12,
+                                    bg=THEME["bg_secondary"], fg=THEME["text_primary"],
+                                    selectbackground=THEME["accent"], selectforeground="white",
+                                    font=(THEME["font"], 9))
+        result_listbox.pack(fill=tk.BOTH, expand=True, padx=20, pady=5)
+        result_listbox.eventos = []
+
+        def filtrar():
+            result_listbox.delete(0, tk.END)
+            result_listbox.eventos = []
+            categorias_seleccionadas = [cat for cat, var in check_vars.items() if var.get()]
+            if not categorias_seleccionadas:
+                messagebox.showinfo("Información", "Selecciona al menos una categoría.", parent=ventana)
+                return
+            eventos_filtrados = []
+            for ev in self.eventos_usuario:
+                if ev.categoria in categorias_seleccionadas:
+                    eventos_filtrados.append(ev)
+            if not eventos_filtrados:
+                result_listbox.insert(tk.END, "No hay eventos en las categorías seleccionadas.")
+            else:
+                for ev in eventos_filtrados:
+                    fecha_mostrar = datetime.strptime(ev.fecha_inicio, "%Y-%m-%d").strftime("%d/%m/%Y")
+                    if ev.fecha_fin and ev.fecha_fin != ev.fecha_inicio:
+                        fechas = f"{fecha_mostrar} → {ev.fecha_fin}"
+                    else:
+                        fechas = fecha_mostrar
+                    hora_str = ev.hora if ev.hora else "---"
+                    result_listbox.insert(tk.END, f"{fechas}  {hora_str}  |  {ev.titulo}  [{ev.categoria}]")
+                    result_listbox.eventos.append(ev)
+
+        def on_doble_click(event):
+            widget = event.widget
+            if hasattr(widget, 'eventos') and widget.curselection():
+                idx = widget.curselection()[0]
+                if idx < len(widget.eventos):
+                    ev = widget.eventos[idx]
+                    self.abrir_dia_por_fecha(ev.fecha_inicio)
+                    ventana.destroy()
+
+        result_listbox.bind("<Double-Button-1>", on_doble_click)
+
+        btn_frame = tk.Frame(ventana, bg=THEME["bg_primary"])
+        btn_frame.pack(fill=tk.X, padx=20, pady=15)
+        self._btn_accent(btn_frame, "Mostrar eventos", filtrar).pack(side=tk.LEFT, padx=5)
+        self._btn_outline(btn_frame, "Cerrar", ventana.destroy).pack(side=tk.LEFT, padx=5)
+
+    def abrir_configuracion(self):
+        ventana = tk.Toplevel(self.root)
+        ventana.title("Configuración")
+        ventana.geometry("420x560")
+        ventana.configure(bg=THEME["bg_primary"])
+        ventana.resizable(False, False)
+        ventana.transient(self.root)
+        ventana.grab_set()
+
+        tk.Label(ventana, text="Notificaciones",
+                 font=(THEME["font"], 13, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="w", padx=24, pady=(20, 4))
+
+        tk.Frame(ventana, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=(0, 12))
+
+        modo_var = tk.StringVar(value=self.notification_mode)
+        opciones = [
+            ("Sin notificaciones", "none"),
+            ("Normal  (2d · 1d · 1h antes)", "normal"),
+            ("Agresiva  (recordatorio diario)", "aggressive"),
+        ]
+
+        for texto, valor in opciones:
+            rb = tk.Radiobutton(
+                ventana, text=texto, variable=modo_var, value=valor,
+                font=(THEME["font"], 10), bg=THEME["bg_primary"],
+                fg=THEME["text_primary"], activebackground=THEME["bg_primary"],
+                selectcolor=THEME["bg_primary"]
+            )
+            rb.pack(anchor="w", padx=24, pady=4)
+
+        tk.Label(ventana, text="Tema de la aplicación",
+                 font=(THEME["font"], 13, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="w", padx=24, pady=(20, 4))
+        tk.Frame(ventana, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=(0, 12))
+
+        theme_var = tk.StringVar(value=self.cargar_configuracion_completa().get("theme", "light"))
+        tema_frame = tk.Frame(ventana, bg=THEME["bg_primary"])
+        tema_frame.pack(anchor="w", padx=24, pady=4)
+        rb_claro = tk.Radiobutton(tema_frame, text="Claro", variable=theme_var, value="light",
+                                  font=(THEME["font"], 10), bg=THEME["bg_primary"],
+                                  fg=THEME["text_primary"], activebackground=THEME["bg_primary"])
+        rb_claro.pack(side=tk.LEFT, padx=(0, 15))
+        rb_oscuro = tk.Radiobutton(tema_frame, text="Oscuro", variable=theme_var, value="dark",
+                                   font=(THEME["font"], 10), bg=THEME["bg_primary"],
+                                   fg=THEME["text_primary"], activebackground=THEME["bg_primary"])
+        rb_oscuro.pack(side=tk.LEFT)
+
+        # --- Notificaciones en segundo plano ---
+        tk.Label(ventana, text="Segundo plano (app cerrada)",
+                 font=(THEME["font"], 13, "bold"),
+                 bg=THEME["bg_primary"], fg=THEME["text_primary"]).pack(anchor="w", padx=24, pady=(20, 4))
+        tk.Frame(ventana, bg=THEME["border"], height=1).pack(fill=tk.X, padx=24, pady=(0, 8))
+
+        registrado_ahora = BackgroundNotifier.esta_registrado()
+        bg_lbl_var = tk.StringVar(
+            value="✅ Activado – recibirás notificaciones aunque la app esté cerrada."
+            if registrado_ahora
+            else "⚪ Desactivado – notificaciones solo mientras la app esté abierta."
+        )
+        tk.Label(ventana, textvariable=bg_lbl_var,
+                 font=(THEME["font"], 9), bg=THEME["bg_primary"],
+                 fg=THEME["text_secondary"], wraplength=320, justify=tk.LEFT).pack(anchor="w", padx=24, pady=(0, 6))
+
+        bg_btn_frame = tk.Frame(ventana, bg=THEME["bg_primary"])
+        bg_btn_frame.pack(anchor="w", padx=24, pady=(0, 4))
+
+        def toggle_background():
+            if BackgroundNotifier.esta_registrado():
+                ok, msg = BackgroundNotifier.desregistrar()
+                if ok:
+                    bg_lbl_var.set("⚪ Desactivado – notificaciones solo mientras la app esté abierta.")
+                    btn_bg.config(text="Activar notificaciones en segundo plano")
+                else:
+                    messagebox.showerror("Error", msg, parent=ventana)
+            else:
+                ok, msg = BackgroundNotifier.registrar()
+                if ok:
+                    bg_lbl_var.set("✅ Activado – recibirás notificaciones aunque la app esté cerrada.")
+                    btn_bg.config(text="Desactivar notificaciones en segundo plano")
+                else:
+                    messagebox.showerror("Error", msg, parent=ventana)
+
+        texto_btn_bg = ("Desactivar notificaciones en segundo plano"
+                        if registrado_ahora
+                        else "Activar notificaciones en segundo plano")
+        btn_bg = tk.Button(bg_btn_frame, text=texto_btn_bg, command=toggle_background,
+                           font=(THEME["font"], 9),
+                           bg=THEME["accent"], fg=THEME["accent_text"],
+                           activebackground=THEME["accent_hover"], activeforeground=THEME["accent_text"],
+                           relief=tk.FLAT, bd=0, padx=10, pady=5, cursor="hand2")
+        btn_bg.pack(side=tk.LEFT)
+
+        def guardar():
+            nuevo_modo = modo_var.get()
+            nuevo_tema = theme_var.get()
+            self.guardar_configuracion_completa(nuevo_modo, nuevo_tema)
+            self.notification_mode = nuevo_modo
+            if nuevo_tema != self.cargar_configuracion_completa().get("theme", "light"):
+                self.cambiar_tema(nuevo_tema)
+            else:
+                ventana.destroy()
+
+        btn_frame = tk.Frame(ventana, bg=THEME["bg_primary"])
+        btn_frame.pack(fill=tk.X, padx=24, pady=16)
+        self._btn_accent(btn_frame, "Guardar", guardar).pack(side=tk.RIGHT)
+
+    # --- Notificaciones ---
+    def start_notification_checker(self):
+        self.root.after(5000, self.check_notifications)
+        self.programar_siguiente_revision()
+
+    def programar_siguiente_revision(self):
+        self.root.after(3600000, self.check_notifications)
+        self.root.after(3600000, self.programar_siguiente_revision)
+
+    def check_notifications(self):
+        if self.notification_mode == "none":
+            return
+        ahora = datetime.now()
+        hoy = ahora.date()
+        hoy_str = hoy.isoformat()
+        eventos_a_notificar = []
+        for ev in self.eventos_usuario:
+            try:
+                fecha_inicio = datetime.strptime(ev.fecha_inicio, "%Y-%m-%d").date()
+                if ev.fecha_fin:
+                    fecha_fin = datetime.strptime(ev.fecha_fin, "%Y-%m-%d").date()
+                else:
+                    fecha_fin = fecha_inicio
+                if fecha_fin < hoy:
+                    continue
+                if self.notification_mode == "aggressive":
+                    if fecha_inicio > hoy or (fecha_inicio <= hoy <= fecha_fin and fecha_inicio != hoy):
+                        clave = f"{self._evento_key(ev)}_daily_{hoy_str}"
+                        if clave not in self.notification_history:
+                            eventos_a_notificar.append((ev, f"Recordatorio diario: {ev.titulo} (del {ev.fecha_inicio} al {ev.fecha_fin})"))
+                            self.notification_history[clave] = True
+                elif self.notification_mode == "normal":
+                    diff_dias = (fecha_inicio - hoy).days
+                    if diff_dias == 2:
+                        clave = f"{self._evento_key(ev)}_2days"
+                        if clave not in self.notification_history:
+                            eventos_a_notificar.append((ev, f"{ev.titulo} comenzará dentro de 2 días ({ev.fecha_inicio})"))
+                            self.notification_history[clave] = True
+                    elif diff_dias == 1:
+                        clave = f"{self._evento_key(ev)}_1day"
+                        if clave not in self.notification_history:
+                            eventos_a_notificar.append((ev, f"{ev.titulo} comenzará MAÑANA ({ev.fecha_inicio})"))
+                            self.notification_history[clave] = True
+                    elif diff_dias == 0 and ev.hora:
+                        hora_evento = datetime.strptime(ev.hora, "%H:%M").time()
+                        fecha_hora_evento = datetime.combine(fecha_inicio, hora_evento)
+                        diferencia = (fecha_hora_evento - ahora).total_seconds()
+                        if 0 < diferencia <= 3600:
+                            clave = f"{self._evento_key(ev)}_1hour"
+                            if clave not in self.notification_history:
+                                minutos_rest = int(diferencia // 60)
+                                eventos_a_notificar.append((ev, f"{ev.titulo} comienza en {minutos_rest} minutos ({ev.hora})"))
+                                self.notification_history[clave] = True
+            except Exception as e:
+                print(f"Error: {e}")
+        for ev, mensaje in eventos_a_notificar:
+            NotificationManager.send_notification(f"Recordatorio: {ev.titulo}", mensaje)
+        if eventos_a_notificar:
+            self.guardar_historial()
+
+    def _evento_key(self, evento):
+        return f"{evento.fecha_inicio}_{evento.fecha_fin}_{evento.titulo}_{evento.hora}"
+
+    def cargar_historial(self):
+        ruta = self.obtener_ruta_historial()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {}
+
+    def guardar_historial(self):
+        ruta = self.obtener_ruta_historial()
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(self.notification_history, f, indent=4)
+
+    # --- Horario items ---
+    def cargar_horario(self):
+        ruta = self.obtener_ruta_horario()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+                self.horario_items = [HorarioItem.from_dict(d) for d in datos]
+        else:
+            self.horario_items = []
+
+    def guardar_horario(self):
+        ruta = self.obtener_ruta_horario()
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump([item.to_dict() for item in self.horario_items], f, indent=4, ensure_ascii=False)
+
+    def agregar_horario_item(self, dia, hora, titulo, descripcion, color, nota):
+        for i, item in enumerate(self.horario_items):
+            if item.dia == dia and item.hora == hora:
+                self.horario_items.pop(i)
+                break
+        nuevo = HorarioItem(dia, hora, titulo, descripcion, color, nota)
+        self.horario_items.append(nuevo)
+        self.guardar_horario()
+        self.actualizar_calendario()
+
+    def eliminar_horario_item(self, dia, hora):
+        for i, item in enumerate(self.horario_items):
+            if item.dia == dia and item.hora == hora:
+                self.horario_items.pop(i)
+                break
+        self.guardar_horario()
+        self.actualizar_calendario()
+
+    def obtener_horario_item(self, dia, hora):
+        for item in self.horario_items:
+            if item.dia == dia and item.hora == hora:
+                return item
+        return None
+
+    def cargar_horario_notas(self):
+        ruta = self.obtener_ruta_horario_notas()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                return f.read()
+        return ""
+
+    def guardar_horario_notas(self, texto):
+        ruta = self.obtener_ruta_horario_notas()
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(texto)
+
+    # --- Classroom ---
+    def autenticar_classroom(self):
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        creds_path = os.path.join(script_dir, 'credentials.json')
+        token_path = os.path.join(script_dir, self.TOKEN_PICKLE_FILE)
+        creds = None
+        if os.path.exists(token_path):
+            with open(token_path, 'rb') as token:
+                creds = pickle.load(token)
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            else:
+                if not os.path.exists(creds_path):
+                    messagebox.showerror(
+                        "Error de configuración",
+                        f"No se encontró 'credentials.json' en:\n{creds_path}\n\n"
+                        "Coloca el archivo en la misma carpeta que el programa."
+                    )
+                    return None
+                flow = InstalledAppFlow.from_client_secrets_file(creds_path, self.SCOPES_CLASSROOM)
+                creds = flow.run_local_server(port=0)
+            with open(token_path, 'wb') as token:
+                pickle.dump(creds, token)
+        return build('classroom', 'v1', credentials=creds)
+
+    def sincronizar_classroom(self):
+        self.lbl_titulo_vista.config(text="Sincronizando con Google Classroom...")
+        self.root.update_idletasks()
+        try:
+            service = self.autenticar_classroom()
+            if service is None:
+                self.lbl_titulo_vista.config(text="Error en autenticación")
+                return
+            courses_result = service.courses().list(pageSize=50).execute()
+            courses = courses_result.get('courses', [])
+            if not courses:
+                messagebox.showinfo("Sincronización", "No se encontraron cursos en Google Classroom.")
+                self.actualizar_calendario()
+                return
+            eventos_creados = 0
+            for course in courses:
+                course_id = course['id']
+                course_name = course['name']
+                coursework = service.courses().courseWork().list(courseId=course_id).execute()
+                assignments = coursework.get('courseWork', [])
+                for assignment in assignments:
+                    work_type = assignment.get('workType')
+                    due_date_obj = assignment.get('dueDate')
+                    due_time_obj = assignment.get('dueTime')
+                    if (work_type in ['ASSIGNMENT', 'SHORT_ANSWER_QUESTION'] and due_date_obj):
+                        titulo = f"{course_name}: {assignment['title']}"
+                        year = due_date_obj.get('year')
+                        month = due_date_obj.get('month')
+                        day = due_date_obj.get('day')
+                        hour = due_time_obj.get('hours', 23) if due_time_obj else 23
+                        minute = due_time_obj.get('minutes', 59) if due_time_obj else 59
+                        fecha_str = f"{year}-{month:02d}-{day:02d}"
+                        hora_str = f"{hour:02d}:{minute:02d}"
+                        altern_link = assignment.get('alternateLink', '')
+                        descripcion = f"Tarea de Google Classroom: {assignment['title']}\nCurso: {course_name}\nEnlace: {altern_link}"
+                        ya_existe = any(
+                            ev.titulo == titulo and ev.fecha_inicio == fecha_str
+                            for ev in self.eventos_usuario
+                        )
+                        if not ya_existe:
+                            nuevo_evento = Evento(
+                                titulo=titulo,
+                                fecha_inicio=fecha_str,
+                                fecha_fin=None,
+                                hora=hora_str,
+                                descripcion=descripcion,
+                                es_festivo=False,
+                                color="#26A69A",
+                                nota=f"ID tarea: {assignment.get('id')}",
+                                categoria="Google Classroom",
+                                prioritario=False,
+                                contacto_nombre="",
+                                contacto_telefono="",
+                                reunion_link=altern_link
+                            )
+                            self.eventos_usuario.append(nuevo_evento)
+                            eventos_creados += 1
+            self.guardar_eventos_usuario()
+            self.agregar_categoria("Google Classroom")
+            self.actualizar_calendario()
+            messagebox.showinfo(
+                "Sincronización completada",
+                f"Se agregaron {eventos_creados} tareas nuevas.\n\n"
+                "Revisa la categoría 'Google Classroom' o la Agenda."
+            )
+        except Exception as e:
+            messagebox.showerror("Error de sincronización", str(e))
+        finally:
+            self.lbl_titulo_vista.config(text=self.vista_actual.capitalize())
+
+    # --- Configuración general ---
+    def cargar_configuracion_completa(self):
+        ruta = self.obtener_ruta_config()
+        if os.path.exists(ruta):
+            with open(ruta, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {"mode": "normal", "theme": "light"}
+
+    def guardar_configuracion_completa(self, mode, theme):
+        ruta = self.obtener_ruta_config()
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump({"mode": mode, "theme": theme}, f, indent=4)
+
+    def cargar_configuracion(self):
+        return self.cargar_configuracion_completa().get("mode", "normal")
+
+    def guardar_configuracion(self, mode):
+        theme = self.cargar_configuracion_completa().get("theme", "light")
+        self.guardar_configuracion_completa(mode, theme)
+        self.notification_mode = mode
+
+    def cambiar_tema(self, theme_name):
+        self.guardar_configuracion_completa(self.notification_mode, theme_name)
+        if messagebox.askyesno("Reinicio necesario", "El tema se aplicará tras reiniciar. ¿Cerrar ahora?"):
+            self.root.quit()
+
+    # --- Botones auxiliares ---
+    def _btn_outline(self, parent, text, command, width=None):
+        kw = dict(text=text, command=command, font=(THEME["font"], 10),
+                  bg=THEME["bg_primary"], fg=THEME["text_secondary"],
+                  activebackground=THEME["bg_hover"], activeforeground=THEME["text_primary"],
+                  relief=tk.FLAT, bd=0, highlightbackground=THEME["border"], highlightthickness=1,
+                  padx=10, pady=5, cursor="hand2")
+        if width:
+            kw["width"] = width
+        btn = tk.Button(parent, **kw)
+        btn.bind("<Enter>", lambda e: btn.config(bg=THEME["bg_hover"]))
+        btn.bind("<Leave>", lambda e: btn.config(bg=THEME["bg_primary"]))
+        return btn
+
+    def _btn_accent(self, parent, text, command, width=None):
+        kw = dict(text=text, command=command, font=(THEME["font"], 10),
+                  bg=THEME["accent"], fg=THEME["accent_text"],
+                  activebackground=THEME["accent_hover"], activeforeground=THEME["accent_text"],
+                  relief=tk.FLAT, bd=0, padx=12, pady=6, cursor="hand2")
+        if width:
+            kw["width"] = width
+        return tk.Button(parent, **kw)
+
+
+# ----------------------------------------------------------------------
+# BackgroundNotifier – gestiona el daemon de notificaciones en segundo plano
+# ----------------------------------------------------------------------
+class BackgroundNotifier:
+    """
+    Registra/desregistra el script como tarea programada del sistema para
+    que las notificaciones lleguen aunque la app esté cerrada.
+
+    Windows : usa el Programador de tareas (schtasks) cada hora.
+    Linux   : usa crontab (entrada @hourly).
+    macOS   : usa launchd (plist en ~/Library/LaunchAgents).
+    """
+
+    TASK_NAME   = "ProyectoGeminisDaemon"
+    DAEMON_FLAG = "--background-check"
+
+    # --- Registro / baja ---
+
+    @classmethod
+    def registrar(cls):
+        try:
+            if sys.platform == "win32":
+                cls._registrar_windows()
+            elif sys.platform == "darwin":
+                cls._registrar_macos()
+            else:
+                cls._registrar_linux()
+            return True, "Notificaciones en segundo plano activadas."
+        except Exception as e:
+            return False, f"No se pudo registrar la tarea:\n{e}"
+
+    @classmethod
+    def desregistrar(cls):
+        try:
+            if sys.platform == "win32":
+                cls._desregistrar_windows()
+            elif sys.platform == "darwin":
+                cls._desregistrar_macos()
+            else:
+                cls._desregistrar_linux()
+            return True, "Notificaciones en segundo plano desactivadas."
+        except Exception as e:
+            return False, f"No se pudo eliminar la tarea:\n{e}"
+
+    @classmethod
+    def esta_registrado(cls):
+        try:
+            if sys.platform == "win32":
+                result = subprocess.run(
+                    ["schtasks", "/Query", "/TN", cls.TASK_NAME],
+                    capture_output=True, text=True
+                )
+                return result.returncode == 0
+            elif sys.platform == "darwin":
+                plist = cls._plist_path()
+                return os.path.exists(plist)
+            else:
+                result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+                return cls.TASK_NAME in result.stdout
+        except Exception:
+            return False
+
+    # ---- Windows ----
+
+    @classmethod
+    def _registrar_windows(cls):
+        script = os.path.abspath(__file__)
+        python = sys.executable
+        comando = f'"{python}" "{script}" {cls.DAEMON_FLAG}'
+        subprocess.run([
+            "schtasks", "/Create", "/F",
+            "/TN", cls.TASK_NAME,
+            "/TR", comando,
+            "/SC", "HOURLY"
+        ], check=True, capture_output=True)
+
+    @classmethod
+    def _desregistrar_windows(cls):
+        subprocess.run(
+            ["schtasks", "/Delete", "/F", "/TN", cls.TASK_NAME],
+            check=True, capture_output=True
+        )
+
+    # ---- macOS ----
+
+    @classmethod
+    def _plist_path(cls):
+        return os.path.expanduser(
+            f"~/Library/LaunchAgents/com.geminis.{cls.TASK_NAME.lower()}.plist"
+        )
+
+    @classmethod
+    def _registrar_macos(cls):
+        script = os.path.abspath(__file__)
+        python = sys.executable
+        plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.geminis.{cls.TASK_NAME.lower()}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{python}</string>
+        <string>{script}</string>
+        <string>{cls.DAEMON_FLAG}</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
+"""
+        plist = cls._plist_path()
+        os.makedirs(os.path.dirname(plist), exist_ok=True)
+        with open(plist, "w") as f:
+            f.write(plist_content)
+        subprocess.run(["launchctl", "load", plist], check=True, capture_output=True)
+
+    @classmethod
+    def _desregistrar_macos(cls):
+        plist = cls._plist_path()
+        if os.path.exists(plist):
+            subprocess.run(["launchctl", "unload", plist], capture_output=True)
+            os.remove(plist)
+
+    # ---- Linux ----
+
+    @classmethod
+    def _registrar_linux(cls):
+        script   = os.path.abspath(__file__)
+        python   = sys.executable
+        nueva    = f"0 * * * * {python} {script} {cls.DAEMON_FLAG}  # {cls.TASK_NAME}"
+        result   = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        cron_actual = result.stdout if result.returncode == 0 else ""
+        if cls.TASK_NAME not in cron_actual:
+            nueva_cron = cron_actual.rstrip("\n") + "\n" + nueva + "\n"
+            proc = subprocess.Popen(["crontab", "-"], stdin=subprocess.PIPE)
+            proc.communicate(nueva_cron.encode())
+
+    @classmethod
+    def _desregistrar_linux(cls):
+        result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        if result.returncode != 0:
+            return
+        lineas = [l for l in result.stdout.splitlines() if cls.TASK_NAME not in l]
+        nueva_cron = "\n".join(lineas) + "\n"
+        proc = subprocess.Popen(["crontab", "-"], stdin=subprocess.PIPE)
+        proc.communicate(nueva_cron.encode())
+
+    # --- Ejecución del chequeo (modo daemon) ---
+
+    @staticmethod
+    def ejecutar_chequeo_background():
+        """
+        Carga eventos desde disco, evalúa qué notificaciones corresponden y
+        las envía usando plyer (o print si no está disponible).
+        Se invoca con el flag --background-check desde la tarea programada.
+        """
+        # Reutilizamos las rutas y lógica de CalendarioApp sin levantar UI
+        base   = CalendarioApp.obtener_ruta_base()
+        ruta_e = CalendarioApp.obtener_ruta_eventos()
+        ruta_h = CalendarioApp.obtener_ruta_historial()
+        ruta_c = CalendarioApp.obtener_ruta_config()
+
+        # Leer configuración de modo
+        modo = "normal"
+        if os.path.exists(ruta_c):
+            try:
+                with open(ruta_c, "r", encoding="utf-8") as f:
+                    modo = json.load(f).get("mode", "normal")
+            except Exception:
+                pass
+
+        if modo == "none":
+            return
+
+        # Leer eventos
+        eventos = []
+        if os.path.exists(ruta_e):
+            try:
+                with open(ruta_e, "r", encoding="utf-8") as f:
+                    eventos = [Evento.from_dict(d) for d in json.load(f)
+                               if not d.get("es_festivo", False)]
+            except Exception:
+                return
+
+        # Leer historial
+        historial = {}
+        if os.path.exists(ruta_h):
+            try:
+                with open(ruta_h, "r", encoding="utf-8") as f:
+                    historial = json.load(f)
+            except Exception:
+                pass
+
+        ahora   = datetime.now()
+        hoy     = ahora.date()
+        hoy_str = hoy.isoformat()
+        nuevas  = False
+
+        def ev_key(ev):
+            return f"{ev.fecha_inicio}_{ev.fecha_fin}_{ev.titulo}_{ev.hora}"
+
+        for ev in eventos:
+            try:
+                fecha_inicio = datetime.strptime(ev.fecha_inicio, "%Y-%m-%d").date()
+                fecha_fin    = datetime.strptime(ev.fecha_fin, "%Y-%m-%d").date() if ev.fecha_fin else fecha_inicio
+                if fecha_fin < hoy:
+                    continue
+
+                if modo == "aggressive":
+                    if fecha_inicio >= hoy:
+                        clave = f"{ev_key(ev)}_daily_{hoy_str}"
+                        if clave not in historial:
+                            NotificationManager.send_notification(
+                                f"Recordatorio: {ev.titulo}",
+                                f"Recordatorio diario: {ev.titulo} ({ev.fecha_inicio})"
+                            )
+                            historial[clave] = True
+                            nuevas = True
+
+                elif modo == "normal":
+                    diff = (fecha_inicio - hoy).days
+                    if diff == 2:
+                        clave = f"{ev_key(ev)}_2days"
+                        if clave not in historial:
+                            NotificationManager.send_notification(
+                                f"En 2 días: {ev.titulo}",
+                                f"{ev.titulo} comienza el {ev.fecha_inicio}"
+                            )
+                            historial[clave] = True
+                            nuevas = True
+                    elif diff == 1:
+                        clave = f"{ev_key(ev)}_1day"
+                        if clave not in historial:
+                            NotificationManager.send_notification(
+                                f"Mañana: {ev.titulo}",
+                                f"{ev.titulo} comienza MAÑANA ({ev.fecha_inicio})"
+                            )
+                            historial[clave] = True
+                            nuevas = True
+                    elif diff == 0 and ev.hora:
+                        hora_ev = datetime.strptime(ev.hora, "%H:%M").time()
+                        fecha_hora_ev = datetime.combine(fecha_inicio, hora_ev)
+                        dif_secs = (fecha_hora_ev - ahora).total_seconds()
+                        if 0 < dif_secs <= 3600:
+                            clave = f"{ev_key(ev)}_1hour"
+                            if clave not in historial:
+                                mins = int(dif_secs // 60)
+                                NotificationManager.send_notification(
+                                    f"¡En {mins} min: {ev.titulo}!",
+                                    f"{ev.titulo} comienza a las {ev.hora}"
+                                )
+                                historial[clave] = True
+                                nuevas = True
+            except Exception as e:
+                print(f"Error procesando evento: {e}")
+
+        if nuevas:
+            try:
+                with open(ruta_h, "w", encoding="utf-8") as f:
+                    json.dump(historial, f, indent=4)
+            except Exception:
+                pass
+
+
+# ----------------------------------------------------------------------
+# Punto de entrada
+# ----------------------------------------------------------------------
+if __name__ == "__main__":
+    # Si se invoca con --background-check, ejecutar chequeo headless y salir
+    if BackgroundNotifier.DAEMON_FLAG in sys.argv:
+        BackgroundNotifier.ejecutar_chequeo_background()
+        sys.exit(0)
+
+    root = tk.Tk()
+    app = CalendarioApp(root)
+    root.mainloop()
