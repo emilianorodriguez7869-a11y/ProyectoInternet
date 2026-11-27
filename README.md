@@ -55,6 +55,8 @@ ChronoFlow/
 │   └── Presentacion_ChronoFlow.pdf
 └── README.md               # Documentación y guía de despliegue
 
+```
+
 ## 📋 Requisitos
 
 - Python 3 instalado.
