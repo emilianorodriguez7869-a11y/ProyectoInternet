@@ -91,6 +91,10 @@ Desarrollar una herramienta que permita mejorar la organización personal y acad
 
 Proyecto desarrollado por estudiantes de Ingeniería en Computación.
 
+Luis Delgado
+Emiliano Rodriguez
+Samuel Sotelo
+
 ## 📚 Materia
 
 Programación para Internet.
