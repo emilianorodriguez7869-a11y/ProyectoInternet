@@ -34,6 +34,27 @@ La aplicación permite administrar eventos mediante un calendario interactivo, o
 | Plyer | Notificaciones de escritorio |
 | GitHub | Control de versiones |
 
+
+## 📁 Estructura del Repositorio
+
+```text
+ChronoFlow/
+├── app.py                  # Aplicación principal del Back-end (Flask)
+├── models.py               # Modelos de base de datos (Usuario, Evento, Horario)
+├── requirements.txt        # Dependencias necesarias para producción
+├── .env.example            # Plantilla de variables de entorno
+├── templates/              # Vistas HTML (Front-end)
+│   ├── login.html
+│   ├── register.html
+│   └── index.html
+├── static/                 # Recursos estáticos
+│   ├── css/style.css
+│   └── js/app.js
+├── docs/                   # Documentación del proyecto
+│   ├── Reporte_ChronoFlow.pdf
+│   └── Presentacion_ChronoFlow.pdf
+└── README.md               # Documentación y guía de despliegue
+
 ## 📋 Requisitos
 
 - Python 3 instalado.
